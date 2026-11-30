@@ -1,7 +1,7 @@
 import * as semver from 'semver';
 import * as vscode from 'vscode';
 import { ToolInfo, ToolSource } from './types';
-import { ToolsListPayload } from '../ApiTable';
+import { outbound, RequestToolPathPayload, ToolPathPayload, ToolsListPayload } from '../ApiTable';
 import {
     BUNDLED_PLUGINS_DIR,
     INSTALLED_FILE,
@@ -9,7 +9,10 @@ import {
     InstalledPlugins,
     PLUGIN_MANIFEST_FILE,
     PLUGINS_DIR,
+    PluginManifest,
+    STORE_DIR,
     parseInstalled,
+    pathInsidePlugins,
     validateManifest
 } from './plugin';
 
@@ -38,11 +41,14 @@ export interface ToolRegistryOptions {
 }
 
 /**
- * 전역 저장소(globalStorageUri)의 플러그인을 찾고 감시한다 (PLUGIN_REGISTRY_PLAN.md §3.1, 3단계).
+ * 전역 저장소의 플러그인을 찾고 감시한다 (구현서 ToolRegistry).
  *
- *   <globalStorageUri>/
- *   ├── installed.json                      id → { version, enabled }
+ *   <globalStorageUri>/osciloscope/
+ *   ├── installed.json                      [{ plugin_name, version, path }]
  *   └── plugins/<id>/<version>/plugin.json  실행 정보 + 진입 파일
+ *
+ * 플러그인 위치는 installed.json의 path로 찾는다. 이름·버전으로 계산하지 않는다
+ * (새로 설치할 위치를 정할 때만 plugins/<id>/<version>/을 쓴다).
  *
  * 도구 로드 경로는 이 저장소 하나다. 기본 도구도 확장 폴더에서 바로 실행하지 않고,
  * initialize() 때 전역 저장소로 시드한 뒤 같은 경로로 읽는다.
@@ -68,12 +74,16 @@ export class ToolRegistry implements vscode.Disposable {
         private readonly options: ToolRegistryOptions = { refreshBundled: false }
     ) {}
 
+    public get storeUri(): vscode.Uri {
+        return vscode.Uri.joinPath(this.globalStorageUri, STORE_DIR);
+    }
+
     public get pluginsUri(): vscode.Uri {
-        return vscode.Uri.joinPath(this.globalStorageUri, PLUGINS_DIR);
+        return vscode.Uri.joinPath(this.storeUri, PLUGINS_DIR);
     }
 
     public get installedUri(): vscode.Uri {
-        return vscode.Uri.joinPath(this.globalStorageUri, INSTALLED_FILE);
+        return vscode.Uri.joinPath(this.storeUri, INSTALLED_FILE);
     }
 
     /**
@@ -98,7 +108,7 @@ export class ToolRegistry implements vscode.Disposable {
      */
     public watch(onChanged: () => void): void {
         this.watcher = vscode.workspace.createFileSystemWatcher(
-            new vscode.RelativePattern(this.globalStorageUri, '**/*')
+            new vscode.RelativePattern(this.storeUri, '**/*')
         );
         const notify = () => {
             if (this.changeTimer) {
@@ -112,20 +122,16 @@ export class ToolRegistry implements vscode.Disposable {
     }
 
     /**
-     * 활성화된 플러그인 목록. 문제가 있는 플러그인도 error를 담아 목록에 남긴다 —
-     * 조용히 사라지면 사용자가 원인을 찾을 수 없다. 비활성(enabled: false)은 목록에 올리지 않는다.
+     * 설치된 플러그인 목록. 문제가 있는 플러그인도 error를 담아 목록에 남긴다 —
+     * 조용히 사라지면 사용자가 원인을 찾을 수 없다.
      */
     public async listTools(): Promise<ToolFile[]> {
         await this.ready;
         const { entries } = await this.readInstalled();
 
-        const tools = await Promise.all(
-            Object.entries(entries)
-                .filter(([, entry]) => entry.enabled)
-                .map(([id, entry]) => this.loadEntry(id, entry))
-        );
+        const tools = await Promise.all(entries.map(entry => this.loadEntry(entry)));
 
-        // 기본 도구를 먼저, 그다음 id 순. installed.json의 키 순서에 화면이 흔들리지 않게 한다.
+        // 기본 도구를 먼저, 그다음 id 순. installed.json의 항목 순서에 화면이 흔들리지 않게 한다.
         return tools.sort((a, b) =>
             (a.source === b.source ? 0 : a.source === 'builtin' ? -1 : 1) ||
             a.id.localeCompare(b.id)
@@ -141,10 +147,42 @@ export class ToolRegistry implements vscode.Disposable {
         return { tools: tools.map(tool => this.toToolInfo(webview, tool)) };
     }
 
+    /**
+     * 플러그인 이름으로 경로를 찾는다 (구현서 ToolRegistry 책임 2).
+     * URI는 넘겨받은 웹뷰 기준이다. 예외를 던지지 않고 실패 사유를 error에 담는다 —
+     * 응답이 오지 않으면 요청한 웹뷰가 계속 기다리게 된다.
+     */
+    public async resolveToolPath(webview: vscode.Webview, pluginName: string): Promise<ToolPathPayload> {
+        try {
+            const tool = await this.find(pluginName);
+            if (!tool) {
+                return { pluginName, error: `설치되지 않은 도구입니다: "${pluginName}"` };
+            }
+            if (tool.error || !tool.fileUri) {
+                return { pluginName, error: tool.error ?? '진입 파일이 없습니다.' };
+            }
+            return { pluginName, uri: webview.asWebviewUri(tool.fileUri).toString(), mtime: tool.mtime };
+        } catch (err) {
+            return { pluginName, error: `경로를 찾지 못했습니다: ${messageOf(err)}` };
+        }
+    }
+
+    /** REQUEST_TOOL_PATH 처리. 세 웹뷰가 같은 함수를 쓰고, 응답은 요청한 웹뷰에만 보낸다. */
+    public async answerToolPath(webview: vscode.Webview, payload: RequestToolPathPayload): Promise<void> {
+        const answer = await this.resolveToolPath(webview, payload?.pluginName ?? '');
+        try {
+            outbound(message => webview.postMessage(message)).toolPath(answer);
+        } catch (err) {
+            // 경로를 찾는 사이 웹뷰가 닫힌 경우
+            this.output.appendLine(`[ToolRegistry] 경로 응답을 보내지 못했습니다 (${answer.pluginName}): ${messageOf(err)}`);
+        }
+    }
+
     // 진입 파일을 해당 웹뷰가 로드할 수 있는 URI로 변환한다.
     // 주의: 웹뷰 인스턴스마다 결과가 다르다. 사이드바용 URI를 메인 패널에 넘기면 로드에 실패한다.
     public toToolInfo(webview: vscode.Webview, tool: ToolFile): ToolInfo {
         return {
+            pluginName  : tool.id,
             id          : tool.id,
             name        : tool.name,
             version     : tool.version,
@@ -168,8 +206,8 @@ export class ToolRegistry implements vscode.Disposable {
 
     // ===== 한 플러그인 읽기 =====
 
-    private async loadEntry(id: string, entry: InstalledEntry): Promise<ToolFile> {
-        const dir = vscode.Uri.joinPath(this.pluginsUri, id, entry.version);
+    private async loadEntry(entry: InstalledEntry): Promise<ToolFile> {
+        const id = entry.plugin_name;
         const base: ToolFile = {
             id,
             name        : id,
@@ -180,6 +218,11 @@ export class ToolRegistry implements vscode.Disposable {
             mtime       : Date.now()
         };
 
+        const dir = this.installDir(entry);
+        if (!dir) {
+            return { ...base, error: `설치 경로가 플러그인 저장소 밖을 가리킵니다: ${entry.path}` };
+        }
+
         let raw: unknown;
         try {
             raw = await this.readJson(vscode.Uri.joinPath(dir, PLUGIN_MANIFEST_FILE));
@@ -187,7 +230,7 @@ export class ToolRegistry implements vscode.Disposable {
             return {
                 ...base,
                 error: isFileNotFound(err)
-                    ? `plugin.json을 찾을 수 없습니다 (${PLUGINS_DIR}/${id}/${entry.version}/${PLUGIN_MANIFEST_FILE})`
+                    ? `plugin.json을 찾을 수 없습니다 (${entry.path})`
                     : `plugin.json을 읽지 못했습니다: ${messageOf(err)}`
             };
         }
@@ -219,6 +262,16 @@ export class ToolRegistry implements vscode.Disposable {
         }
     }
 
+    /**
+     * installed.json의 path → 설치 폴더 URI. 저장소 plugins/ 밖이면 undefined.
+     * 저장소 URI에서 다시 이어 붙인다 — path의 드라이브 문자 대소문자가 달라도
+     * localResourceRoots와 앞부분이 같아야 웹뷰가 읽을 수 있다.
+     */
+    private installDir(entry: InstalledEntry): vscode.Uri | undefined {
+        const segments = pathInsidePlugins(this.pluginsUri.fsPath, entry.path);
+        return segments ? vscode.Uri.joinPath(this.pluginsUri, ...segments) : undefined;
+    }
+
     // ===== installed.json =====
 
     /**
@@ -231,10 +284,10 @@ export class ToolRegistry implements vscode.Disposable {
             raw = await this.readJson(this.installedUri);
         } catch (err) {
             if (isFileNotFound(err)) {
-                return { entries: {}, clean: true };
+                return { entries: [], clean: true };
             }
             this.reportProblems([`${INSTALLED_FILE}을 읽지 못했습니다: ${messageOf(err)}. 빈 목록으로 간주합니다.`]);
-            return { entries: {}, clean: false };
+            return { entries: [], clean: false };
         }
 
         const { entries, problems } = parseInstalled(raw);
@@ -261,11 +314,7 @@ export class ToolRegistry implements vscode.Disposable {
 
     /**
      * <확장>/plugins/<id>/ 의 기본 도구를 전역 저장소에 설치하고 installed.json에 등록한다.
-     *
-     * - 버전 폴더가 없으면 복사한다 (refreshBundled면 항상 다시 복사).
-     * - installed.json에 항목이 없으면 enabled: true로 추가한다.
-     * - 항목이 있으면 enabled는 건드리지 않는다 — 사용자가 끈 기본 도구를 다시 켜지 않는다.
-     * - 확장 업데이트로 번들 버전이 더 높아졌으면 version만 올린다.
+     * 도구 하나의 설치가 실패해도 나머지는 계속 등록한다.
      */
     private async seedBundled(): Promise<void> {
         const bundledRoot = vscode.Uri.joinPath(this.extensionUri, BUNDLED_PLUGINS_DIR);
@@ -278,74 +327,143 @@ export class ToolRegistry implements vscode.Disposable {
             return;
         }
 
-        const { entries, clean } = await this.readInstalled();
-        let changed = false;
-
+        const bundled: { source: vscode.Uri; manifest: PluginManifest }[] = [];
         for (const [dirName, type] of children) {
             if (type !== vscode.FileType.Directory) {
                 continue;
             }
-            const source = vscode.Uri.joinPath(bundledRoot, dirName);
-
-            let raw: unknown;
-            try {
-                raw = await this.readJson(vscode.Uri.joinPath(source, PLUGIN_MANIFEST_FILE));
-            } catch (err) {
-                this.output.appendLine(`[ToolRegistry] 기본 도구 ${dirName}의 plugin.json을 읽지 못했습니다: ${messageOf(err)}`);
-                continue;
-            }
-            const version = (raw as { version?: unknown })?.version;
-            const result  = validateManifest(raw, { id: dirName, version: typeof version === 'string' ? version : '' });
-            if (result.error !== undefined) {
-                this.output.appendLine(`[ToolRegistry] 기본 도구 ${dirName}을(를) 건너뜁니다: ${result.error}`);
-                continue;
-            }
-
-            const { id, version: bundledVersion } = result.manifest;
-            this.bundledIds.add(id);
-
-            const parent = vscode.Uri.joinPath(this.pluginsUri, id);
-            const target = vscode.Uri.joinPath(parent, bundledVersion);
-            if (this.options.refreshBundled || !(await this.exists(target))) {
-                await this.installFolder(source, parent, bundledVersion);
-            }
-
-            const current = entries[id];
-            if (!current) {
-                entries[id] = { version: bundledVersion, enabled: true };
-                changed = true;
-            } else if (semver.gt(bundledVersion, current.version)) {
-                current.version = bundledVersion;
-                changed = true;
+            const source   = vscode.Uri.joinPath(bundledRoot, dirName);
+            const manifest = await this.readBundledManifest(source, dirName);
+            if (manifest) {
+                this.bundledIds.add(manifest.id);
+                bundled.push({ source, manifest });
             }
         }
 
-        if (!changed) {
-            return;
-        }
+        const { entries, clean } = await this.readInstalled();
         if (!clean) {
+            // 등록을 저장할 수 없는 상태에서 교체하면, 지운 폴더를 installed.json이 계속 가리킨다.
             this.output.appendLine(
-                `[ToolRegistry] ${INSTALLED_FILE}에 문제가 있어 기본 도구 등록을 저장하지 않았습니다. 파일을 고친 뒤 다시 여세요.`
+                `[ToolRegistry] ${INSTALLED_FILE}에 문제가 있어 기본 도구를 설치하지 않았습니다. 파일을 고친 뒤 다시 여세요.`
             );
             return;
         }
-        await this.writeInstalled(entries);
+
+        for (const { source, manifest } of bundled) {
+            try {
+                if (await this.seedOne(source, manifest, entries)) {
+                    // 도구마다 바로 저장한다. 교체 뒤 저장 전에 꺼지는 구간을 짧게 하기 위함이다.
+                    await this.writeInstalled(entries);
+                }
+            } catch (err) {
+                this.output.appendLine(`[ToolRegistry] 기본 도구 ${manifest.id} 설치 실패: ${messageOf(err)}`);
+            }
+        }
+    }
+
+    private async readBundledManifest(source: vscode.Uri, dirName: string): Promise<PluginManifest | undefined> {
+        let raw: unknown;
+        try {
+            raw = await this.readJson(vscode.Uri.joinPath(source, PLUGIN_MANIFEST_FILE));
+        } catch (err) {
+            this.output.appendLine(`[ToolRegistry] 기본 도구 ${dirName}의 plugin.json을 읽지 못했습니다: ${messageOf(err)}`);
+            return undefined;
+        }
+        const version = (raw as { version?: unknown })?.version;
+        const result  = validateManifest(raw, { id: dirName, version: typeof version === 'string' ? version : '' });
+        if (result.error !== undefined) {
+            this.output.appendLine(`[ToolRegistry] 기본 도구 ${dirName}을(를) 건너뜁니다: ${result.error}`);
+            return undefined;
+        }
+        return result.manifest;
     }
 
     /**
-     * 폴더를 버전 폴더로 설치한다. 같은 위치의 임시 폴더에 먼저 복사한 뒤 이름을 바꾼다 —
-     * 복사가 중간에 끊겨도 반쯤 찬 버전 폴더가 "설치됨"으로 보이지 않게 하기 위함이다 (§3.1).
+     * 기본 도구 하나를 시드한다. entries를 고쳤으면(저장이 필요하면) true.
+     *
+     * - 등록이 없으면 설치하고 등록한다.
+     * - 번들 버전이 더 높으면 교체한다 (기존 버전 폴더는 삭제).
+     * - 같은 버전인데 등록된 폴더가 없거나 저장소 밖이면 다시 설치하고 path를 바로잡는다.
+     * - 같은 버전이고 폴더가 있으면 그대로 둔다 (refreshBundled면 다시 복사).
+     * - 설치된 버전이 더 높으면 건드리지 않는다.
      */
-    private async installFolder(source: vscode.Uri, parent: vscode.Uri, version: string): Promise<void> {
+    private async seedOne(source: vscode.Uri, manifest: PluginManifest, entries: InstalledPlugins): Promise<boolean> {
+        const { id, version } = manifest;
+        const target  = vscode.Uri.joinPath(this.pluginsUri, id, version);
+        const current = entries.find(entry => entry.plugin_name === id);
+
+        if (!current) {
+            if (this.options.refreshBundled || !(await this.exists(target))) {
+                await this.installFolder(source, id, version);
+            }
+            entries.push({ plugin_name: id, version, path: target.fsPath });
+            return true;
+        }
+
+        if (semver.gt(version, current.version)) {
+            await this.installFolder(source, id, version, current);
+            current.version = version;
+            current.path    = target.fsPath;
+            return true;
+        }
+        if (semver.lt(version, current.version)) {
+            return false;
+        }
+
+        const dir = this.installDir(current);
+        if (dir && await this.exists(dir)) {
+            if (this.options.refreshBundled && dir.toString() === target.toString()) {
+                await this.installFolder(source, id, version);
+            }
+            return false;
+        }
+        await this.installFolder(source, id, version);
+        current.path = target.fsPath;
+        return true;
+    }
+
+    /**
+     * 폴더를 plugins/<id>/<version>/ 으로 설치한다 (구현서 Edge Case 순서).
+     * 임시 폴더 설치 성공 → 기존 버전 삭제 → 새 버전 넣기. installed.json 갱신은 호출자가 한다.
+     * 임시 폴더를 거치므로 복사가 중간에 끊겨도 기존 버전은 남고, 반쯤 찬 폴더가 "설치됨"으로 보이지 않는다.
+     *
+     * TODO(여러 창 동시 실행): 임시 폴더 이름이 고정이고 installed.json 읽기·쓰기에 잠금이 없다.
+     * 창 여러 개가 동시에 활성화되면 서로의 임시 폴더를 지우거나 installed.json을 덮어쓸 수 있다.
+     * 창마다 다른 임시 폴더 이름과 저장소 잠금(또는 쓰기 직전 재확인)을 검토할 것.
+     */
+    private async installFolder(
+        source: vscode.Uri,
+        id: string,
+        version: string,
+        previous?: InstalledEntry
+    ): Promise<void> {
+        const parent  = vscode.Uri.joinPath(this.pluginsUri, id);
         const target  = vscode.Uri.joinPath(parent, version);
         const partial = vscode.Uri.joinPath(parent, `.${version}.partial`);
 
         await vscode.workspace.fs.createDirectory(parent);
         await this.remove(partial);
         await vscode.workspace.fs.copy(source, partial, { overwrite: true });
+        if (previous) {
+            await this.removePrevious(previous);
+        }
         await this.remove(target);
         await vscode.workspace.fs.rename(partial, target, { overwrite: false });
         this.output.appendLine(`[ToolRegistry] 기본 도구를 설치했습니다: ${target.fsPath}`);
+    }
+
+    /**
+     * 교체되는 기존 버전 폴더를 지운다. path는 사용자가 고칠 수 있는 값이므로
+     * 정확히 plugins/<id>/<version>/ 일 때만 지운다 — 다른 플러그인이나 상위 폴더를 지우지 않기 위함이다.
+     */
+    private async removePrevious(entry: InstalledEntry): Promise<void> {
+        const expected = vscode.Uri.joinPath(this.pluginsUri, entry.plugin_name, entry.version);
+        const dir      = this.installDir(entry);
+        if (!dir || dir.toString() !== expected.toString()) {
+            this.output.appendLine(`[ToolRegistry] 기존 버전 폴더를 지우지 않았습니다 (예상 위치가 아님): ${entry.path}`);
+            return;
+        }
+        await this.remove(dir);
     }
 
     // ===== 파일 유틸 =====

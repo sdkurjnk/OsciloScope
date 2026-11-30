@@ -18,6 +18,8 @@ export const CommandTypes = Object.freeze({
   START_RENDER      : 'START_RENDER',
   GET_TOOLS_LIST    : 'GET_TOOLS_LIST',
   TOOLS_LIST        : 'TOOLS_LIST',
+  REQUEST_TOOL_PATH : 'REQUEST_TOOL_PATH',
+  TOOL_PATH         : 'TOOL_PATH',
   SELECT_TOOL       : 'SELECT_TOOL',
   OPEN_TOOL         : 'OPEN_TOOL',
   TOOLS_CHANGED     : 'TOOLS_CHANGED',

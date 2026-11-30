@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import * as fs from 'fs';
 import * as path from 'path';
-import { route, OsciloScopeMessage, CommandTypes, ToolErrorPayload } from './ApiTable';
+import { route, OsciloScopeMessage, CommandTypes, RequestToolPathPayload, ToolErrorPayload } from './ApiTable';
 import { injectCspSource, webviewResourceRoots } from './WebviewSupport';
 
 export class OsciloScopeWebviewPanel {
@@ -17,6 +17,9 @@ export class OsciloScopeWebviewPanel {
     // 예전에는 이 패널의 route가 UI_READY만 처리해서 TOOL_ERROR가 확장에서 버려졌고,
     // 사이드바는 실행 중 실패한 도구를 끝내 알지 못했다.
     public static onToolError?: (payload: ToolErrorPayload) => void;
+
+    // 메인 패널의 경로 요청을 처리할 곳. URI는 요청한 웹뷰 기준이어야 하므로 webview를 함께 넘긴다.
+    public static onToolPathRequest?: (webview: vscode.Webview, payload: RequestToolPathPayload) => void;
 
     public static createOrShow(extensionUri: vscode.Uri, globalStorageUri: vscode.Uri): void {
     if (OsciloScopeWebviewPanel.panel) {
@@ -80,7 +83,8 @@ export class OsciloScopeWebviewPanel {
     }
 
     public static receiveDataFromWebview(): void {
-        OsciloScopeWebviewPanel.panel.webview.onDidReceiveMessage((message: OsciloScopeMessage) =>
+        const webview = OsciloScopeWebviewPanel.panel.webview;
+        webview.onDidReceiveMessage((message: OsciloScopeMessage) =>
             route(message, {
                 [CommandTypes.UI_READY]: () => {
                     console.log('[OsciloScopeWebviewPanel] 프론트 로딩 완료!');
@@ -92,6 +96,9 @@ export class OsciloScopeWebviewPanel {
                 },
                 [CommandTypes.TOOL_ERROR]: payload => {
                     OsciloScopeWebviewPanel.onToolError?.(payload);
+                },
+                [CommandTypes.REQUEST_TOOL_PATH]: payload => {
+                    OsciloScopeWebviewPanel.onToolPathRequest?.(webview, payload);
                 }
             })
         );

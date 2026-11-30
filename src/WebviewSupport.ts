@@ -1,22 +1,22 @@
 import * as vscode from 'vscode';
-import { PLUGINS_DIR } from './tool/plugin';
+import { PLUGINS_DIR, STORE_DIR } from './tool/plugin';
 
 const CSP_SOURCE_TOKEN = /\{\{cspSource\}\}/g;
 
 // 웹뷰 3개(사이드바·메인 패널·검사 패널)가 같은 규칙을 써야 하는 것들을 모아 둔다.
 // 한쪽만 고치면 도구가 한 웹뷰에서만 로드되거나, 한쪽에만 CSP가 걸리는 상황이 생긴다.
 
-// 웹뷰가 읽을 수 있는 리소스 범위 (PLUGIN_REGISTRY_PLAN.md §3, 3단계).
-// - <확장>/osciloscope         : 우리 웹뷰 자원 (HTML·JS·CSS·tool-host)
-// - <globalStorageUri>/plugins : 설치된 플러그인 (기본 도구도 시드로 여기에 설치된다)
+// 웹뷰가 읽을 수 있는 리소스 범위.
+// - <확장>/osciloscope                     : 우리 웹뷰 자원 (HTML·JS·CSS·tool-host)
+// - <globalStorageUri>/osciloscope/plugins : 설치된 플러그인 (기본 도구도 시드로 여기에 설치된다)
 //
-// 계획서는 globalStorageUri 전체를 추가하라고 되어 있지만 plugins/ 하위로 좁혔다.
+// 저장소 전체가 아니라 plugins/ 하위로 좁혔다.
 // 웹뷰가 읽을 일이 없는 installed.json 등 저장소의 다른 파일까지 노출할 이유가 없기 때문이다.
 // 워크스페이스 폴더와 <확장>/tools는 도구 로드 경로가 전역 저장소로 단일화되면서 뺐다.
 export function webviewResourceRoots(extensionUri: vscode.Uri, globalStorageUri: vscode.Uri): vscode.Uri[] {
     return [
         vscode.Uri.joinPath(extensionUri, 'osciloscope'),
-        vscode.Uri.joinPath(globalStorageUri, PLUGINS_DIR)
+        vscode.Uri.joinPath(globalStorageUri, STORE_DIR, PLUGINS_DIR)
     ];
 }
 
