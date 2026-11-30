@@ -5,9 +5,9 @@ import { TOOL_ID_PATTERN } from './types';
 /**
  * 플러그인 패키지 계약 (BE) — plugin.json
  *
- * 플러그인 하나 = 전역 저장소의 폴더 하나다 (PLUGIN_REGISTRY_PLAN.md §3.1).
+ * 플러그인 하나 = 전역 저장소의 폴더 하나다.
  *
- *   <globalStorageUri>/plugins/<id>/<version>/
+ *   <globalStorageUri>/osciloscope/plugins/<id>/<version>/
  *   ├── plugin.json      ← 이 파일이 정의하는 실행 정보
  *   └── index.js         ← 진입 파일 (이름은 plugin.json의 entry)
  *
@@ -66,12 +66,15 @@ export interface PluginManifest {
     hostApi     : string;
 }
 
-// ===== 전역 저장소 레이아웃 (§3.1) =====
+// ===== 전역 저장소 레이아웃 (구현서 User Space) =====
 
-/** <globalStorageUri>/plugins/<id>/<version>/ */
+/** <globalStorageUri>/osciloscope/ — 확장 버전과 무관하게 관리되는 저장소 루트 */
+export const STORE_DIR = 'osciloscope';
+
+/** <globalStorageUri>/osciloscope/plugins/<id>/<version>/ */
 export const PLUGINS_DIR = 'plugins';
 
-/** <globalStorageUri>/installed.json */
+/** <globalStorageUri>/osciloscope/installed.json (Local Index) */
 export const INSTALLED_FILE = 'installed.json';
 
 /**
@@ -80,16 +83,18 @@ export const INSTALLED_FILE = 'installed.json';
  */
 export const BUNDLED_PLUGINS_DIR = 'plugins';
 
-/** installed.json의 항목 하나. */
+/** installed.json의 항목 하나. 설치되어 있으면 사용 가능한 것으로 본다. */
 export interface InstalledEntry {
-    /** 사용 중인 버전. plugins/<id>/<version>/ 폴더를 가리킨다. */
-    version : string;
-    /** false면 목록에 올리지 않고 로드하지 않는다. */
-    enabled : boolean;
+    /** 플러그인 식별자. 표시 이름이 아니라 plugin.json의 id다. */
+    plugin_name : string;
+    /** 설치된 버전 (X.Y.Z). plugin.json의 version과 같아야 한다. */
+    version     : string;
+    /** 설치 폴더의 절대경로. 진입 파일은 이 폴더의 plugin.json entry로 찾는다. */
+    path        : string;
 }
 
-/** installed.json 전체: 플러그인 id → 설치 정보. */
-export type InstalledPlugins = Record<string, InstalledEntry>;
+/** installed.json 전체: 설치 항목의 목록. */
+export type InstalledPlugins = InstalledEntry[];
 
 // ===== 검증 =====
 
@@ -190,30 +195,49 @@ export function entryPathError(entry: string): string | null {
  * 파일 전체를 버리지 않는 이유: 항목 하나의 오타로 모든 플러그인이 사라지면 원인을 찾기 어렵다.
  */
 export function parseInstalled(raw: unknown): { entries: InstalledPlugins; problems: string[] } {
-    const entries: InstalledPlugins = {};
+    const entries: InstalledPlugins = [];
     const problems: string[] = [];
 
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-        problems.push('installed.json이 객체가 아닙니다. 빈 목록으로 간주합니다.');
+    if (!Array.isArray(raw)) {
+        problems.push('installed.json이 목록이 아닙니다. 빈 목록으로 간주합니다.');
         return { entries, problems };
     }
 
-    for (const [id, value] of Object.entries(raw as Record<string, unknown>)) {
-        const entry = value as Partial<InstalledEntry> | null;
-        if (!PLUGIN_ID_PATTERN.test(id)) {
-            problems.push(`installed.json: 플러그인 id 형식이 잘못되었습니다: "${id}"`);
-            continue;
+    raw.forEach((value: unknown, index) => {
+        const entry = (value ?? {}) as Partial<InstalledEntry>;
+        const name  = entry.plugin_name;
+        if (typeof name !== 'string' || !PLUGIN_ID_PATTERN.test(name)) {
+            problems.push(`installed.json: ${index + 1}번째 항목의 plugin_name이 없거나 형식이 잘못되었습니다.`);
+            return;
         }
-        if (!entry || typeof entry !== 'object' ||
-            typeof entry.version !== 'string' || !PLUGIN_VERSION_PATTERN.test(entry.version)) {
-            problems.push(`installed.json: "${id}"의 version이 없거나 X.Y.Z 형식이 아닙니다.`);
-            continue;
+        if (typeof entry.version !== 'string' || !PLUGIN_VERSION_PATTERN.test(entry.version)) {
+            problems.push(`installed.json: "${name}"의 version이 없거나 X.Y.Z 형식이 아닙니다.`);
+            return;
         }
-        if (typeof entry.enabled !== 'boolean') {
-            problems.push(`installed.json: "${id}"의 enabled가 true/false가 아닙니다.`);
-            continue;
+        if (typeof entry.path !== 'string' || !path.isAbsolute(entry.path)) {
+            problems.push(`installed.json: "${name}"의 path가 없거나 절대경로가 아닙니다.`);
+            return;
         }
-        entries[id] = { version: entry.version, enabled: entry.enabled };
-    }
+        if (entries.some(other => other.plugin_name === name)) {
+            problems.push(`installed.json: "${name}"이(가) 중복되었습니다. 처음 항목만 사용합니다.`);
+            return;
+        }
+        entries.push({ plugin_name: name, version: entry.version, path: entry.path });
+    });
     return { entries, problems };
+}
+
+/**
+ * 설치 경로를 plugins/ 기준 하위 경로 조각으로 바꾼다. plugins/ 자신이거나 밖이면 null.
+ *
+ * installed.json의 path는 사용자가 고칠 수 있다. 밖을 가리키면 웹뷰가 읽을 수 없고(localResourceRoots),
+ * 버전 교체 때 저장소와 무관한 폴더를 지우게 되므로 반드시 이 함수를 거친다.
+ */
+export function pathInsidePlugins(pluginsRoot: string, installPath: string): string[] | null {
+    const relative = path.relative(pluginsRoot, installPath);
+    if (relative === '' || path.isAbsolute(relative)) {
+        return null;
+    }
+    const segments = relative.split(path.sep);
+    return segments[0] === '..' ? null : segments;
 }

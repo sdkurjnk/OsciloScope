@@ -35,6 +35,10 @@ export enum CommandTypes {
     // --- 플러그인 구조 ---
     // 확장은 도구 코드를 실행하지 않는다. 목록의 name/version은 plugin.json에서 읽어 보낸다.
     // (만들기 CREATE_TOOL · 복사 COPY_TOOL · TOOL_CREATED는 워크스페이스 도구 경로와 함께 제거됐다.)
+    REQUEST_TOOL_PATH = "REQUEST_TOOL_PATH",
+    // 웹뷰(사이드바·메인·검사) → ext: 플러그인 이름으로 경로 요청 (RequestToolPathPayload)
+    TOOL_PATH         = "TOOL_PATH",
+    // ext → 요청한 웹뷰: 그 웹뷰 기준 URI 또는 오류 (ToolPathPayload)
     SELECT_TOOL       = "SELECT_TOOL",
     // sidebar webview → ext: 실행할 도구 선택 (SelectToolPayload)
     OPEN_TOOL         = "OPEN_TOOL",
@@ -75,11 +79,24 @@ export interface UpdateAllDataPayload {
 // UPDATE_ALL_DATA에 실리는 도구 참조.
 // 주의: uri는 메인 패널 웹뷰 기준으로 계산해야 한다. ToolInfo.uri(사이드바 기준)를 재사용하면 로드 실패.
 export interface ToolRef {
-    id    : string;
-    uri   : string;
-    // 도구 파일 수정 시각. 웹뷰가 같은 도구의 START 재실행인지(재사용),
-    // 파일이 바뀌었는지(새로 import)를 가르는 데 쓴다. ESM 캐시 무효화 키이기도 하다.
-    mtime : number;
+    pluginName : string;        // 실행할 플러그인 이름. 경로는 REQUEST_TOOL_PATH로 요청한다
+    id         : string;        // [FE 전환 후 제거] pluginName과 같은 값
+    uri        : string;        // [FE 전환 후 제거] TOOL_PATH의 uri로 대체
+    mtime      : number;        // [FE 전환 후 제거] TOOL_PATH의 mtime으로 대체
+}
+
+export interface RequestToolPathPayload {
+    pluginName : string;
+}
+
+// REQUEST_TOOL_PATH의 응답. 성공이면 uri·mtime, 실패면 error가 있다 (둘 다 있는 경우는 없다).
+export interface ToolPathPayload {
+    pluginName : string;        // 요청에 실린 이름. 어느 요청의 응답인지 구분한다
+    uri       ?: string;        // 진입 파일 URI — 요청한 웹뷰 기준. 다른 웹뷰에서 재사용하면 로드 실패
+    // 진입 파일 수정 시각. 같은 도구의 START 재실행인지(재사용), 파일이 바뀌었는지(새로 import)를
+    // 가르는 데 쓴다. ESM 캐시 무효화 키이기도 하다.
+    mtime     ?: number;
+    error     ?: string;
 }
 
 export interface LogFileLoadedPayload {
@@ -105,7 +122,7 @@ export interface ValidateToolPayload {
 
 export interface RunValidationPayload {
     toolId  : string;
-    toolUri : string;           // 검사 패널 웹뷰 기준 URI
+    toolUri : string;           // [FE 전환 후 제거] 검사 패널 웹뷰 기준 URI. REQUEST_TOOL_PATH로 대체
 }
 
 export interface ToolErrorPayload {
@@ -114,7 +131,7 @@ export interface ToolErrorPayload {
     phase   : ToolErrorPhase;
 }
 
-// TOOLS_LIST의 payload. 전역 저장소에 설치·활성화된 플러그인 목록.
+// TOOLS_LIST의 payload. installed.json에 등록된 플러그인 목록.
 // 확장은 도구 코드를 실행하지 않으므로 plugin.json에서 읽은 정보(ToolInfo)만 담는다.
 // (워크스페이스 도구 경로가 사라져 trusted·workspaceReady 필드는 제거됐다.)
 export interface ToolsListPayload {
@@ -147,6 +164,10 @@ export interface ProtocolMap {
     // 사이드바 → ext: 도구 목록 요청
     [CommandTypes.TOOLS_LIST]:        ToolsListPayload;
     // ext → 사이드바: 도구 파일 목록 회신
+    [CommandTypes.REQUEST_TOOL_PATH]: RequestToolPathPayload;
+    // 웹뷰(사이드바·메인·검사) → ext: 플러그인 이름으로 경로 요청
+    [CommandTypes.TOOL_PATH]:         ToolPathPayload;
+    // ext → 요청한 웹뷰: 경로 또는 오류
     [CommandTypes.SELECT_TOOL]:       SelectToolPayload;
     // 사이드바 → ext: 선택한 도구 id 통지
     [CommandTypes.OPEN_TOOL]:         OpenToolPayload;
@@ -182,6 +203,7 @@ export function outbound(post: PostMessage) {
         logFileLoaded:    (payload: ProtocolMap[CommandTypes.LOG_FILE_LOADED])   => send(CommandTypes.LOG_FILE_LOADED, payload),
         toolsList:        (payload: ProtocolMap[CommandTypes.TOOLS_LIST])        => send(CommandTypes.TOOLS_LIST, payload),
         toolsChanged:     ()                                                     => send(CommandTypes.TOOLS_CHANGED, {}),
+        toolPath:         (payload: ProtocolMap[CommandTypes.TOOL_PATH])         => send(CommandTypes.TOOL_PATH, payload),
         validationResult: (payload: ProtocolMap[CommandTypes.VALIDATION_RESULT]) => send(CommandTypes.VALIDATION_RESULT, payload),
         runValidation:    (payload: ProtocolMap[CommandTypes.RUN_VALIDATION])    => send(CommandTypes.RUN_VALIDATION, payload),
         toolError:        (payload: ProtocolMap[CommandTypes.TOOL_ERROR])        => send(CommandTypes.TOOL_ERROR, payload)

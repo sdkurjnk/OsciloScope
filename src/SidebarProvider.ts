@@ -45,6 +45,9 @@ export class SidebarProvider implements vscode.WebviewViewProvider {
             [CommandTypes.SELECT_LOG_FILE]: () => this.run('로그 파일 선택', () => this.selectLogFile()),
             [CommandTypes.START_RENDER]:    payload => this.run('렌더링', () => this.startRender(payload)),
             [CommandTypes.GET_TOOLS_LIST]:  () => this.run('도구 목록', () => this.sendToolsList()),
+            [CommandTypes.REQUEST_TOOL_PATH]: payload => {
+                void this.registry.answerToolPath(webviewView.webview, payload);
+            },
             [CommandTypes.SELECT_TOOL]:     payload => { this.selectedToolId = payload.toolId; },
             [CommandTypes.OPEN_TOOL]:       payload => this.run('도구 열기', () => this.openTool(payload.toolId)),
             [CommandTypes.VALIDATE_TOOL]:   payload => this.run('도구 검사', () => this.validateTool(payload.toolId))

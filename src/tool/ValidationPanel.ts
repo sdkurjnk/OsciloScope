@@ -93,6 +93,9 @@ export class ValidationPanel {
                     toolId,
                     toolUri: panel.webview.asWebviewUri(toolFileUri).toString()
                 }),
+                [CommandTypes.REQUEST_TOOL_PATH]: payload => {
+                    void this.registry.answerToolPath(panel.webview, payload);
+                },
                 [CommandTypes.VALIDATION_RESULT]: payload => finish(payload)
             }));
 

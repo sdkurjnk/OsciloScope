@@ -20,14 +20,16 @@ export type ToolSource = 'builtin' | 'user';
 // 표시 정보(name/version/description/hostApi)는 plugin.json에서 읽으므로
 // 웹뷰가 목록을 만들기 위해 도구를 import할 필요가 없다.
 export interface ToolInfo {
-    id          : string;       // plugin.json의 id (= installed.json 키)
+    pluginName  : string;       // installed.json의 plugin_name. 경로 요청(REQUEST_TOOL_PATH)에 쓰는 이름
+    // 아래는 구현서 기준(이름만 제공)으로는 없어도 되지만, 현재 FE가 끊기지 않도록 남긴 필드다.
+    id          : string;       // pluginName과 같은 값. 현재 FE가 선택·검사의 키로 쓴다
     name        : string;       // 표시 이름. plugin.json을 읽지 못했으면 id
     version     : string;       // 설치된 버전 (installed.json 기준)
     description : string;
     hostApi     : string;       // plugin.json의 hostApi. 읽지 못했으면 빈 문자열
     source      : ToolSource;
-    uri         : string;       // 진입 파일의 asWebviewUri 결과 — 받는 웹뷰 기준. error면 빈 문자열
-    mtime       : number;       // ESM 캐시 무효화용 (import(uri + '?v=' + mtime))
+    uri         : string;       // [FE 전환 후 제거] 진입 파일의 asWebviewUri 결과 — 받는 웹뷰 기준. error면 빈 문자열
+    mtime       : number;       // [FE 전환 후 제거] ESM 캐시 무효화용. TOOL_PATH의 mtime으로 대체
     error      ?: string;       // 확장 단계에서 이미 실패 (plugin.json 오류, hostApi 비호환, 진입 파일 없음 등)
 }
 
