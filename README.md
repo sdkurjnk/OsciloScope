@@ -102,13 +102,12 @@ Change tags:
 
 ## Analysis tools
 
-The analysis view is drawn by a **tool** — a small ES module with two hooks, `analyze` (compute) and
-`render` (draw). Two ship with the extension, and you can write your own.
+The analysis view is drawn by a **tool** — a plugin made of a `plugin.json` and an ES module that
+exports `metadata`, `activate(api)` and `deactivate()` (Host API 1.0.0). Two ship with the extension,
+and you can install your own into the global plugin store.
 
-- **+ 만들기** in the sidebar scaffolds `.osciloscope/tools/<id>.tool.js` with type definitions
-  attached, so autocompletion works while you edit.
-- The generated file already runs — you start from something working, not an empty shell.
-- The **✓** button runs a black-box validation: 12 checks across 5 standard fixtures
+- Each tool draws inside its own shadow root, so its styles never leak into the panel or other tools.
+- The **✓** button runs a black-box validation: 11 checks across 5 standard fixtures
   (normal, empty, deleted, recursive, legacy).
 
 Writing guide: [`docs/plugin-tools.md`](docs/plugin-tools.md).

@@ -3,19 +3,19 @@
 /**
  * 사이드바 뷰 진입점
  *
- * 하는 일 (설계문서 5.4 ~ 5.7):
+ * 하는 일:
  * - 로그 파일 선택(SOURCE) / 렌더링 시작(START)
- * - 도구 목록 표시 — 확장은 파일 정보만 주므로, 이름·버전은 여기서 import해 채운다
- * - 도구 관리 액션: 만들기 / 복사 / 열기 / 검사
+ * - 설치된 플러그인 목록 표시 — 이름·버전·설명은 확장이 plugin.json에서 읽어 보낸다
+ * - 도구 관리 액션: 열기(✎) / 검사(✓)
  *
- * 확장이 도구를 실행할 수 없어서 목록을 만드는 일조차 웹뷰 몫이다.
- * 그래서 이 파일이 tool-host의 로더를 함께 쓴다.
+ * 사이드바는 도구 코드를 import하지 않는다. 목록을 여는 것만으로 모듈 최상위 코드가
+ * 실행되지 않게 하기 위해서다. 도구 실행은 메인 패널, 검사는 검사 패널이 맡는다.
  */
 
-import { createApiTable, CommandTypes } from '../../js/ApiTable.js';
+import { createApiTable, CommandTypes, ToolErrorPhase } from '../../js/ApiTable.js';
 import { toListEntry } from '../../tool-host/ToolLoader.js';
 
-// 도구를 import하기 전에 API를 잡고 전역에서 지운다 (설계문서 3.3).
+// API를 잡고 전역에서 지운다 (설계문서 3.3).
 const vscode = acquireVsCodeApi();
 delete window.acquireVsCodeApi;
 
@@ -23,27 +23,28 @@ delete window.acquireVsCodeApi;
 const api = createApiTable(vscode);
 
 const el = {
-  srcRow    : document.getElementById('srcRow'),
-  srcName   : document.getElementById('srcName'),
-  pickBtn   : document.getElementById('pickBtn'),
-  startBtn  : document.getElementById('startBtn'),
-  createBtn : document.getElementById('createBtn'),
-  notice    : document.getElementById('toolNotice'),
-  list      : document.getElementById('toolList')
+  srcRow   : document.getElementById('srcRow'),
+  srcName  : document.getElementById('srcName'),
+  pickBtn  : document.getElementById('pickBtn'),
+  startBtn : document.getElementById('startBtn'),
+  list     : document.getElementById('toolList')
 };
 
 const state = {
   hasLogFile : false,
   selectedId : null,
-  tools      : [],          // loadToolInfos 결과
+  tools      : [],          // toListEntry 결과
   checks     : new Map(),   // toolId → 'pass' | 'warn' | 'fail' | 'running'
-  listSeq    : 0            // 늦게 끝난 이전 로드가 새 목록을 덮어쓰지 않도록
+  reasons    : new Map()    // toolId → 실행 중 오류 메시지 (메인 패널이 보낸 TOOL_ERROR)
 };
+
+// 실행을 막을 만큼 심각한 실행 오류. 위젯 콜백·deactivate 실패는 화면이 이미 떴거나
+// 정리 단계라 경고로만 표시하고 다시 실행할 수 있게 둔다.
+const BLOCKING_PHASES = new Set([ToolErrorPhase.LOAD, ToolErrorPhase.ACTIVATE, ToolErrorPhase.UPDATE]);
 
 // --- 발신 ---
 
 el.pickBtn.addEventListener('click', () => api.selectLogFile());
-el.createBtn.addEventListener('click', () => api.createTool());
 
 // 선택 상태는 selectTool로도 보내지만, START에도 실어 불일치를 없앤다 (설계문서 9.2)
 el.startBtn.addEventListener('click', () => {
@@ -58,14 +59,8 @@ api.route({
   [CommandTypes.LOG_FILE_LOADED]: onLogFileLoaded,
   [CommandTypes.TOOLS_LIST]:      onToolsList,
 
-  // 파일 감시 알림. 목록을 직접 받지 않고 다시 요청한다.
+  // 전역 저장소 변경 알림. 목록을 직접 받지 않고 다시 요청한다.
   [CommandTypes.TOOLS_CHANGED]:   () => api.getToolsList(),
-
-  // 만들거나 복사한 도구를 바로 선택 상태로 둔다. 목록 자체는 감시가 갱신한다.
-  [CommandTypes.TOOL_CREATED]: payload => {
-    state.selectedId = payload?.toolId ?? state.selectedId;
-    state.checks.delete(payload?.toolId);
-  },
 
   [CommandTypes.VALIDATION_RESULT]: onValidationResult,
   [CommandTypes.TOOL_ERROR]:        onToolError
@@ -82,25 +77,12 @@ function onLogFileLoaded(payload) {
   syncStart();
 }
 
-async function onToolsList(payload) {
-  const seq = ++state.listSeq;
-  const { tools = [], trusted = true, workspaceReady = true } = payload || {};
-
-  // '만들기'는 워크스페이스가 있어야 가능하다 (설계문서 5.2)
-  el.createBtn.disabled = !workspaceReady;
-  showNotice(trusted, workspaceReady);
-
-  // 각 도구를 import해서 meta를 채운다. 실패한 것도 목록에 남는다 (설계문서 5.6).
-  // 이름·버전·설명은 확장이 plugin.json에서 읽어 보낸다. 도구 코드는 import하지 않는다.
-  const loaded = tools.map(toListEntry);
-  if (seq !== state.listSeq) {
-    return;   // 그 사이 목록이 다시 왔다
-  }
-
-  state.tools = loaded;
+function onToolsList(payload) {
+  // 실패한 것(plugin.json 오류, hostApi 비호환, 진입 파일 없음)도 사유와 함께 목록에 남는다.
+  state.tools = (payload?.tools || []).map(toListEntry);
 
   // 선택했던 도구가 사라졌거나 깨졌으면 선택을 푼다
-  const current = loaded.find(tool => tool.id === state.selectedId);
+  const current = state.tools.find(tool => tool.id === state.selectedId);
   if (!current || !current.ok) {
     state.selectedId = null;
   }
@@ -117,26 +99,32 @@ function onValidationResult(report) {
     ? (report.checks?.some(check => check.status === 'warn') ? 'warn' : 'pass')
     : 'fail';
   state.checks.set(report.toolId, status);
+  // 다시 검사했으면 이전 실행 오류는 그 결과로 대신한다
+  state.reasons.delete(report.toolId);
 
   // 이미 선택해 둔 도구가 재검사에서 fail이 되면 선택을 푼다
   if (status === 'fail' && state.selectedId === report.toolId) {
-    state.selectedId = null;
-    api.selectTool(undefined);
+    deselect();
   }
 
   renderList();
   syncStart();
 }
 
+/**
+ * 메인 패널에서 도구가 실패했다 (확장이 중계). 로드·activate·갱신 실패는 다시 실행해도
+ * 같으므로 막고, 위젯 콜백·deactivate 실패는 경고로만 남긴다.
+ */
 function onToolError(payload) {
   if (!payload || !payload.toolId) {
     return;
   }
-  state.checks.set(payload.toolId, 'fail');
+  const blocking = BLOCKING_PHASES.has(payload.phase);
+  state.checks.set(payload.toolId, blocking ? 'fail' : 'warn');
+  state.reasons.set(payload.toolId, `실행 중 오류 (${payload.phase}): ${payload.message}`);
 
-  if (state.selectedId === payload.toolId) {
-    state.selectedId = null;
-    api.selectTool(undefined);
+  if (blocking && state.selectedId === payload.toolId) {
+    deselect();
   }
 
   renderList();
@@ -145,24 +133,13 @@ function onToolError(payload) {
 
 // --- 렌더 ---
 
-function showNotice(trusted, workspaceReady) {
-  let message = '';
-  if (!trusted) {
-    message = '워크스페이스가 신뢰되지 않아 사용자 도구를 불러오지 않습니다. 신뢰를 부여하면 목록에 나타납니다.';
-  } else if (!workspaceReady) {
-    message = '폴더를 연 상태에서만 도구를 만들 수 있습니다.';
-  }
-  el.notice.textContent = message;
-  el.notice.hidden = message === '';
-}
-
 function renderList() {
   el.list.textContent = '';
 
   if (state.tools.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'tool-empty';
-    empty.textContent = '표시할 도구가 없습니다';
+    empty.textContent = '설치된 도구가 없습니다';
     el.list.appendChild(empty);
     return;
   }
@@ -175,7 +152,7 @@ function renderList() {
 function createRow(tool) {
   const broken = !tool.ok;
   const failed = isFailed(tool.id);
-  // 검사에서 fail이 난 도구는 깨진 도구와 같이 취급한다. 검사가 결과 아이콘만 그리고
+  // 검사·실행에서 fail이 난 도구는 깨진 도구와 같이 취급한다. 결과 아이콘만 그리고
   // 실행을 막지 않으면, fail을 보고도 그대로 렌더할 수 있어 검사를 신뢰할 수 없게 된다.
   const blocked = broken || failed;
 
@@ -187,7 +164,7 @@ function createRow(tool) {
   radio.type = 'radio';
   radio.name = 'osc-tool';
   radio.checked = tool.id === state.selectedId;
-  radio.disabled = blocked;   // 깨진 도구·검사 실패 도구는 선택할 수 없다 (설계문서 5.6)
+  radio.disabled = blocked;
   radio.addEventListener('change', () => selectTool(tool.id));
   item.appendChild(radio);
 
@@ -199,7 +176,7 @@ function createRow(tool) {
 
   const name = document.createElement('span');
   name.className = 'tn';
-  name.textContent = tool.name || tool.id;   // 로드 실패면 파일명 id가 남는다
+  name.textContent = tool.name || tool.id;   // plugin.json을 못 읽었으면 id가 남는다
   line.appendChild(name);
 
   if (tool.version) {
@@ -211,15 +188,12 @@ function createRow(tool) {
   if (tool.source === 'builtin') {
     line.appendChild(badge('기본', 'builtin'));
   }
-  if (tool.overrides) {
-    line.appendChild(badge('재정의', 'override'));
-  }
 
   main.appendChild(line);
 
-  // 설명 또는 오류 메시지. 도구가 준 문자열이라 textContent로 넣는다.
+  // 설명 또는 오류 사유. 확장·도구가 준 문자열이라 textContent로 넣는다.
   const reason = broken ? tool.error
-               : failed ? '유효성 검사에 실패해 실행할 수 없습니다. 고친 뒤 다시 검사하세요.'
+               : failed ? (state.reasons.get(tool.id) ?? '유효성 검사에 실패해 실행할 수 없습니다. 고친 뒤 다시 검사하세요.')
                : null;
   const sub = reason ?? tool.description;
   if (sub) {
@@ -233,7 +207,7 @@ function createRow(tool) {
   item.appendChild(checkIcon(tool.id));
   item.appendChild(actions(tool, broken));
 
-  item.title = reason ?? (tool.description || tool.id);
+  item.title = reason ?? state.reasons.get(tool.id) ?? (tool.description || tool.id);
   return item;
 }
 
@@ -245,7 +219,7 @@ function checkIcon(toolId) {
   icon.textContent = { pass: '✓', warn: '!', fail: '✕', running: '…' }[status] ?? '';
   if (status) {
     icon.title = {
-      pass: '검사 통과', warn: '경고 있음', fail: '검사 실패', running: '검사 중'
+      pass: '검사 통과', warn: '경고 있음', fail: '실패', running: '검사 중'
     }[status];
   }
   return icon;
@@ -256,12 +230,7 @@ function actions(tool, broken) {
   wrap.className = 'tool-acts';
 
   // 깨진 도구도 열 수는 있어야 한다 — 원인을 봐야 고친다
-  wrap.appendChild(actButton('✎', '파일 열기', () => api.openTool(tool.id)));
-
-  if (tool.source === 'builtin') {
-    // 번들 도구는 직접 못 고치므로 워크스페이스로 복사해서 쓴다 (설계문서 5.7)
-    wrap.appendChild(actButton('⧉', '워크스페이스로 복사', () => api.copyTool(tool.id)));
-  }
+  wrap.appendChild(actButton('✎', '진입 파일 열기', () => api.openTool(tool.id)));
 
   if (!broken) {
     wrap.appendChild(actButton('✓', '유효성 검사', () => {
@@ -302,6 +271,11 @@ function isFailed(toolId) {
   return state.checks.get(toolId) === 'fail';
 }
 
+function deselect() {
+  state.selectedId = null;
+  api.selectTool(undefined);
+}
+
 function selectTool(toolId) {
   if (isFailed(toolId)) {
     renderList();   // 라디오가 눌린 것처럼 보이는 상태를 되돌린다
@@ -314,12 +288,11 @@ function selectTool(toolId) {
 }
 
 /**
- * START 조건: 로그 파일이 있고, 선택한 도구가 검사에서 fail이 아닐 것.
+ * START 조건: 로그 파일이 있고, 선택한 도구가 fail이 아닐 것.
  *
  * 도구를 안 골랐으면 확장이 기본 도구로 떨어뜨리므로 그대로 열어 준다.
  * 미검사(아이콘 없음) 상태까지 막지 않는 이유는 검사 결과가 세션 메모리에만 있어서다 —
- * 사이드바를 접었다 펴면 전부 미검사로 돌아가 START가 잠긴다. 확장 쪽에 mtime과 함께
- * 결과를 영속화한 뒤에 게이트를 넓히는 것이 맞다.
+ * 사이드바를 접었다 펴면 전부 미검사로 돌아가 START가 잠긴다.
  */
 function syncStart() {
   const selectedFailed = state.selectedId !== null && isFailed(state.selectedId);

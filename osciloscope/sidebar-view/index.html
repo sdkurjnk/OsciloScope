@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<!-- 사이드바도 도구 파일을 import한다(목록의 name/version을 채우기 위해, 설계문서 5.4).
-     사용자 코드를 로드하는 이상 CSP를 명시한다. {{cspSource}}는 확장이 채운다. -->
+<!-- 사이드바는 도구 코드를 실행하지 않는다(목록은 확장이 plugin.json에서 읽어 보낸다).
+     그래도 로그 파일명 같은 외부 문자열을 그리므로 CSP를 명시한다. {{cspSource}}는 확장이 채운다. -->
 <meta http-equiv="Content-Security-Policy" content="
   default-src 'none';
   script-src {{cspSource}};
@@ -31,11 +31,7 @@
 
   <!-- TOOLS: 분석 도구 목록 -->
   <div class="sbv-tools">
-    <div class="lbl lbl-row">
-      <span>TOOLS</span>
-      <button class="mk-btn" id="createBtn" title="분석 도구 만들기">+ 만들기</button>
-    </div>
-    <div class="notice" id="toolNotice" hidden></div>
+    <div class="lbl">TOOLS</div>
     <div class="tool-list" id="toolList">
       <div class="tool-empty" id="toolEmpty">불러오는 중…</div>
     </div>

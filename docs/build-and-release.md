@@ -40,10 +40,9 @@ Extension Host 코드(`src/`)는 webpack으로 단일 `dist/extension.js`로 번
 
 | 대상 | 주의 |
 | --- | --- |
-| `tools/*.tool.js` | 없으면 기본 도구가 사라져 START가 실패한다 |
-| `assets/templates/tool-skeleton.js` | 없으면 '만들기'가 동작하지 않는다 |
+| `plugins/<id>/{plugin.json, index.js}` | 기본 도구. 없으면 전역 저장소로 시드할 것이 없어 START가 실패한다 |
 | `assets/templates/osciloscope-tool.d.ts` | `**/*.ts` 규칙에 걸리므로 **예외 규칙이 필요하다**. 빠지면 도구 작성 시 자동완성이 안 된다 |
-| `osciloscope/tool-host/**` | 위젯·검사기·픽스처. 픽스처가 빠지면 유효성 검사가 실패한다 |
+| `osciloscope/tool-host/**` | 위젯·위젯 스타일(`widgets/widgets.css`)·검사기·픽스처. 픽스처가 빠지면 유효성 검사가, `widgets.css`가 빠지면 위젯 화면이 깨진다 |
 
 ## 태그 기반 버저닝
 
