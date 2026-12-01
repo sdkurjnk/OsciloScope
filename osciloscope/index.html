@@ -16,8 +16,6 @@
   connect-src 'none';">
 <title>OsciloScope</title>
 <link rel="stylesheet" href="css/layout.css">
-<link rel="stylesheet" href="css/sidebar.css">
-<link rel="stylesheet" href="css/timeline.css">
 </head>
 <body>
 
@@ -28,7 +26,7 @@
   <div class="badge waiting" id="badge">대기 중</div>
 </div>
 
-<!-- host.mount — 도구가 전부 그린다 -->
+<!-- 도구 영역 — ToolHost가 shadow root를 붙이고 도구가 그 안에 전부 그린다 -->
 <div id="pluginRoot"></div>
 
 <script type="module" src="js/main.js"></script>

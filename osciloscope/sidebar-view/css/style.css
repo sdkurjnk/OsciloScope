@@ -1,5 +1,5 @@
 /* ── 사이드바 뷰 (VS Code Activity Bar 패널) ──
-   메인 패널(css/sidebar.css)과 달리 폭이 고정이 아니라 유동적이라
+   메인 패널의 변수 목록 위젯과 달리 폭이 고정이 아니라 유동적이라
    width 지정 대신 VS Code 테마 CSS 변수를 써서 자연스럽게 맞춤 */
 
 body {
@@ -26,7 +26,7 @@ body {
   margin-bottom: 8px;
 }
 
-/* SOURCE row — 메인 패널 css/sidebar.css의 .src-row와 동일한 톤으로 맞춤 */
+/* SOURCE row */
 .src-row {
   display: flex;
   align-items: center;
@@ -87,40 +87,6 @@ body {
 }
 .start-btn:disabled { opacity: .45; cursor: default; }
 
-/* ── TOOLS 헤더 (라벨 + 만들기 버튼) ── */
-.lbl-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-}
-.mk-btn {
-  border: 1px solid var(--vscode-input-border, #3c3c3c);
-  background: #2d2d2d;
-  color: #cccccc;
-  font-family: inherit;
-  font-size: 10px;
-  border-radius: 3px;
-  padding: 2px 6px;
-  cursor: pointer;
-  letter-spacing: 0;
-  white-space: nowrap;
-}
-.mk-btn:hover:not(:disabled) { background: #37373d; border-color: #4a4a4a; }
-.mk-btn:disabled { opacity: .45; cursor: default; }
-
-/* 워크스페이스 없음 / 신뢰 안 됨 안내 */
-.notice {
-  font-size: 11px;
-  line-height: 1.5;
-  color: #dcdcaa;
-  background: rgba(220,220,170,.08);
-  border: 1px solid #4a4a2f;
-  border-radius: 3px;
-  padding: 6px 8px;
-  margin-bottom: 8px;
-}
-
 /* ── 도구 목록 ── */
 .tool-list { display: flex; flex-direction: column; gap: 2px; }
 
@@ -169,7 +135,7 @@ body {
 }
 .tool-sub.err { color: #f48771; white-space: normal; }
 
-/* 배지: 기본 / 재정의 */
+/* 배지: 기본 도구 */
 .tool-badge {
   font-size: 9px;
   padding: 0 4px;
@@ -179,7 +145,6 @@ body {
   flex-shrink: 0;
 }
 .tool-badge.builtin  { color: #858585; }
-.tool-badge.override { color: #c586c0; border-color: #4b2f4a; }
 
 /* 검사 결과 아이콘 */
 .tool-check { font-size: 11px; flex-shrink: 0; width: 12px; text-align: center; }

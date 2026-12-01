@@ -60,7 +60,7 @@ body {
 .badge.connected { border: 1px solid #4ec9b0; color: #4ec9b0; }
 .badge.error     { border: 1px solid #f48771; color: #f48771; }
 
-/* 도구 전용 영역 (host.mount) */
+/* 도구 영역. ToolHost가 이 안에 shadow host(.osc-tool-host)를 붙인다 */
 #pluginRoot {
   flex: 1;
   overflow: hidden;
@@ -83,25 +83,4 @@ body {
 .tool-error .te-ico { font-size: 22px; }
 .tool-error .te-msg { color: #9d9d9d; max-width: 520px; word-break: break-word; }
 
-/* ── 2단 레이아웃 위젯 (host.widgets.layout) ── */
-.osc-widget.osc-layout {
-  display: flex;
-  height: 100%;
-  overflow: hidden;
-}
-.osc-widget .osc-pane-left {
-  width: 220px;
-  flex-shrink: 0;
-  background: #252526;
-  border-right: 1px solid #3c3c3c;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
-.osc-widget .osc-pane-right {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  display: flex;
-  flex-direction: column;
-}
+/* 표준 위젯 스타일은 도구의 shadow root 안에서만 쓰이므로 tool-host/widgets/widgets.css로 옮겼다. */

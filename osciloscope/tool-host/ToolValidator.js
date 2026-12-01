@@ -2,17 +2,32 @@
 
 /**
  * ToolValidator
- * - 블랙박스 유효성 검사 (설계문서 7장)
+ * - 블랙박스 유효성 검사 (설계문서 7장, 플러그인 구조 전환 후 11항목)
  *
  * 도구의 소스는 읽지 않는다. 정해진 입력을 넣고 **거동만** 본다.
- * 반환값에 규격이 없으므로 "무엇을 반환했는가"가 아니라 "어떻게 행동했는가"를 검사한다.
+ * 실제 실행과 **같은 ToolSession**으로 mount → activate → update → deactivate를 돌린다 —
+ * 검사와 실행이 다른 경로를 타면 "검사는 통과했는데 실행하면 깨진다"가 생긴다.
  *
  * 이 모듈은 ValidationPanel이 띄운 전용 임시 패널에서 실행된다. 도구가 무한 루프에
  * 빠지면 확장이 그 패널을 dispose해서 회수하므로, 여기서는 시간을 재기만 하면 된다.
+ *
+ * | # | 항목         | 보는 것 |
+ * |---|--------------|---------|
+ * | 1 | 로드         | import 성공, default export가 객체 |
+ * | 2 | 형태         | metadata 4필드, activate·deactivate 함수, metadata.id = 도구 id |
+ * | 3 | 최상위 부작용 | import만으로 DOM·전역이 바뀌지 않음 |
+ * | 4 | activate 실행 | 픽스처 5종에서 예외 없음 |
+ * | 5 | 동기성       | activate · deactivate · onLogUpdate 콜백이 Promise를 반환하지 않음 |
+ * | 6 | 입력 불변     | activate·갱신 후 getLogs() 결과가 그대로 |
+ * | 7 | 결정성       | activate → deactivate → activate를 새 컨테이너에 반복해 같은 DOM |
+ * | 8 | 로그 갱신     | 다른 픽스처로 onLogUpdate 발생 → 예외 없음 (구독 안 하면 skip) |
+ * | 9 | 영역 격리     | 컨테이너 밖(document · shadow root) 변경 없음, 전역 추가 없음 |
+ * |10 | 정리         | deactivate 후 타이머·전역 리스너가 남지 않음 |
+ * |11 | 실행 시간     | 픽스처당 3초, 전체 13초 |
  */
 
 import { importTool } from './ToolLoader.js';
-import { createContext, createHost, shapeError, isThenable } from './ToolHost.js';
+import { ToolSession, ToolContractError, shapeError } from './ToolHost.js';
 import { messageOf } from '../js/util.js';
 
 import normal    from './fixtures/normal.js';
@@ -34,16 +49,18 @@ const FIXTURE_BUDGET_MS = 3_000;
 /** 전체 예산. 확장의 15초 타임아웃보다 먼저 끝나야 리포트를 돌려줄 수 있다. */
 const TOTAL_BUDGET_MS   = 13_000;
 
+const FILE_PATH = '/validation/fixture.jsonl';
+
+/** 선언 순서 = 리포트 행 순서 */
 const CHECK = {
   LOAD        : '로드',
   SHAPE       : '형태',
   SIDE_EFFECT : '최상위 부작용',
-  ANALYZE     : 'analyze 실행',
+  ACTIVATE    : 'activate 실행',
   SYNC        : '동기성',
   IMMUTABLE   : '입력 불변',
-  DETERMINISM : 'analyze 결정성',
-  RENDER      : 'render 실행',
-  RENDER_DET  : '렌더 결정성',
+  DETERMINISM : '결정성',
+  LOG_UPDATE  : '로그 갱신',
   ISOLATION   : '영역 격리',
   CLEANUP     : '정리',
   DURATION    : '실행 시간'
@@ -58,10 +75,10 @@ export async function runValidation({ toolId, toolUri }) {
   const started = now();
 
   // --- 1. 로드 · 3. 최상위 부작용 ---
-  // 모듈 최상위 코드는 import 시점에 실행된다. 목록을 만들 때도 한 번 돌기 때문에
-  // 여기서 DOM을 건드리거나 전역을 늘리면 사이드바를 여는 것만으로 부작용이 난다.
+  // 모듈 최상위 코드는 import 시점에 실행된다. 여기서 DOM을 건드리거나 전역을 늘리면
+  // 도구를 고르는 것만으로 부작용이 난다.
   const globalsBefore = globalKeys();
-  const domWatch = watchDom(null);
+  const domWatch = watchMutations(document, null);
 
   let tool;
   try {
@@ -94,21 +111,20 @@ export async function runValidation({ toolId, toolUri }) {
   const problem = shapeError(tool, toolId);
   if (problem) {
     report.fail(CHECK.SHAPE, problem);
-    return report.build();   // analyze/render를 돌릴 수 없다
+    return report.build();   // activate를 돌릴 수 없다
   }
-  report.pass(CHECK.SHAPE, 'meta와 analyze/render가 계약대로 있습니다.');
-
-  if (typeof tool.dispose !== 'function') {
-    report.warn(CHECK.CLEANUP, 'dispose()가 없습니다. 타이머·전역 리스너를 쓴다면 반드시 구현하세요.');
-  }
+  report.pass(CHECK.SHAPE, 'metadata와 activate/deactivate가 계약대로 있습니다.');
 
   // --- 픽스처별 검사 ---
-  for (const [name, logs] of FIXTURES) {
+  for (let i = 0; i < FIXTURES.length; i++) {
+    const [name, logs] = FIXTURES[i];
     if (now() - started > TOTAL_BUDGET_MS) {
       report.fail(CHECK.DURATION, `전체 검사가 ${TOTAL_BUDGET_MS / 1000}초를 넘겨 ${name} 이후를 건너뛰었습니다.`);
       break;
     }
-    runFixture(report, tool, name, logs);
+    // 로그 갱신에는 다음 픽스처를 넣는다 — 다른 모양의 로그로 갱신돼도 버티는지 본다.
+    const [, nextLogs] = FIXTURES[(i + 1) % FIXTURES.length];
+    runFixture(report, tool, name, logs, nextLogs);
   }
 
   return report.build();
@@ -116,48 +132,17 @@ export async function runValidation({ toolId, toolUri }) {
 
 // ── 픽스처 한 건 ────────────────────────────────────────────
 
-function runFixture(report, tool, fixture, logs) {
+function runFixture(report, tool, fixture, logs, nextLogs) {
   const began = now();
 
-  // 6. 입력 불변 — 도구가 입력 배열을 제자리 수정하면 재실행이나 다른 도구 실행에
-  //    영향을 준다. 원본의 깊은 복사본과 대조한다.
-  const snapshot = safeClone(logs);
-  const ctx = createContext({ filePath: '/validation/fixture.jsonl', log: () => {} });
+  const lifecycleOk = checkLifecycle(report, tool, fixture, logs, nextLogs);
 
-  // 4·5. analyze 실행 · 동기성
-  let model;
-  try {
-    model = tool.analyze(logs, ctx);
-  } catch (err) {
-    report.fail(CHECK.ANALYZE, `analyze()에서 예외가 발생했습니다: ${messageOf(err)}`, fixture);
-    return;
-  }
-  report.pass(CHECK.ANALYZE, 'analyze()가 예외 없이 반환했습니다.', fixture);
-
-  if (isThenable(model)) {
-    report.fail(CHECK.SYNC, 'analyze()가 Promise를 반환했습니다. 비동기 도구는 지원하지 않습니다.', fixture);
-    return;
+  // 7. 결정성 — 생명주기가 정상일 때만 의미가 있다
+  if (lifecycleOk) {
+    checkDeterminism(report, tool, fixture, logs);
   }
 
-  if (snapshot !== CLONE_FAILED && !deepEqual(snapshot, logs)) {
-    report.fail(CHECK.IMMUTABLE, 'analyze() 실행 후 rawLogs가 변경되었습니다.', fixture);
-  } else {
-    report.pass(CHECK.IMMUTABLE, '입력을 수정하지 않았습니다.', fixture);
-  }
-
-  // 7. analyze 결정성 — model에 규격이 없으므로 structuredClone으로 복제해 비교한다.
-  //    함수나 DOM 노드가 섞여 복제할 수 없으면 skip으로 두고 9번으로 대신 판정한다.
-  checkAnalyzeDeterminism(report, tool, ctx, logs, model, fixture);
-
-  // 8·5·10·11. render 실행 · 동기성 · 영역 격리 · 정리
-  const rendered = checkRender(report, tool, model, fixture);
-
-  // 9. 렌더 결정성 — 분리된 컨테이너 두 개에 각각 렌더해 innerHTML을 비교한다.
-  if (rendered) {
-    checkRenderDeterminism(report, tool, ctx, logs, fixture);
-  }
-
-  // 12. 실행 시간
+  // 11. 실행 시간
   const elapsed = now() - began;
   if (elapsed > FIXTURE_BUDGET_MS) {
     report.fail(CHECK.DURATION,
@@ -167,133 +152,153 @@ function runFixture(report, tool, fixture, logs) {
   }
 }
 
-function checkAnalyzeDeterminism(report, tool, ctx, logs, first, fixture) {
-  const cloned = safeClone(first);
-  if (cloned === CLONE_FAILED) {
-    report.skip(CHECK.DETERMINISM,
-      '반환값에 복제할 수 없는 값(함수·DOM 노드 등)이 있어 렌더 결정성으로 대신 판정합니다.', fixture);
-    return;
-  }
+/**
+ * 4·5·6·8·9·10 — mount → activate → update → deactivate를 한 번 돌리며 본다.
+ * activate가 정상이면 true.
+ */
+function checkLifecycle(report, tool, fixture, logs, nextLogs) {
+  // 6. 입력 불변 — 도구에는 복제본을 넘기고, 넘기지 않은 원본과 대조한다.
+  const given = safeClone(logs);
+  const callbackErrors = [];
 
-  let second;
-  try {
-    second = tool.analyze(logs, ctx);
-  } catch (err) {
-    report.fail(CHECK.DETERMINISM, `두 번째 analyze()에서 예외가 발생했습니다: ${messageOf(err)}`, fixture);
-    return;
-  }
+  const stage = createStage();
+  const session = new ToolSession(tool, {
+    filePath        : FILE_PATH,
+    logs            : given === CLONE_FAILED ? logs : given,
+    log             : () => {},
+    onCallbackError : err => callbackErrors.push(err)
+  });
 
-  if (deepEqual(cloned, second)) {
-    report.pass(CHECK.DETERMINISM, '2회 실행 결과가 같습니다.', fixture);
-  } else {
-    report.fail(CHECK.DETERMINISM,
-      '2회 실행 결과가 다릅니다. Date.now()나 Math.random()을 쓰지 않았는지 확인하세요.', fixture);
-  }
-}
+  // mount까지는 우리가 만든 DOM이다. 관찰은 그 뒤, 도구를 부르기 직전에 시작한다.
+  session.mount(stage);
 
-function checkRender(report, tool, model, fixture) {
-  // 화면에 보이지 않게 두되 document에는 붙인다. 완전히 떼어 두면 크기를 재는 도구가
-  // 실제와 다르게 동작하고, MutationObserver로 mount 밖 변경을 가려내기도 어렵다.
-  const stage = document.createElement('div');
-  stage.setAttribute('style', 'position:absolute;left:-99999px;top:0;width:800px;height:600px;');
-  const mount = document.createElement('div');
-  stage.appendChild(mount);
-  document.body.appendChild(stage);
-
-  const domWatch = watchDom(mount);
-  const timers   = instrumentTimers();
+  const timers = instrumentTimers();
   // 전역 스냅샷은 계측을 건 뒤에 뜬다. instrumentTimers가 addEventListener 등을
   // window의 own property로 얹기 때문에, 먼저 뜨면 우리 계측이 "도구가 추가한 전역"으로 잡힌다.
   const globalsBefore = globalKeys();
+  // document에 건 observer는 shadow 안쪽 변경을 보고하지 않는다. 그래서 둘을 따로 건다:
+  // ① document — 잡히는 변경은 모두 위반 (shadow host의 속성 변경 포함)
+  // ② shadow root — 컨테이너 하위만 허용, 우리 <link> 제거·shadow root 직속 추가는 위반
+  const docWatch    = watchMutations(document, null);
+  const shadowWatch = watchMutations(session.shadowRoot, session.container);
 
-  let ok = false;
+  let activated = false;
+  let syncOk    = true;
+
+  // 4·5. activate 실행 · 동기성
   try {
-    const host = createHost({ mount, filePath: '/validation/fixture.jsonl', log: () => {} });
-    const result = tool.render(model, host);
-
-    if (isThenable(result)) {
-      report.fail(CHECK.SYNC, 'render()가 Promise를 반환했습니다. 비동기 도구는 지원하지 않습니다.', fixture);
-    } else {
-      report.pass(CHECK.SYNC, 'analyze/render 모두 동기 함수입니다.', fixture);
-      report.pass(CHECK.RENDER, 'render()가 예외 없이 완료했습니다.', fixture);
-      ok = true;
-    }
+    session.activate();
+    activated = true;
+    report.pass(CHECK.ACTIVATE, 'activate()가 예외 없이 완료했습니다.', fixture);
   } catch (err) {
-    report.fail(CHECK.RENDER, `render()에서 예외가 발생했습니다: ${messageOf(err)}`, fixture);
+    if (err instanceof ToolContractError) {
+      syncOk = false;
+      report.fail(CHECK.SYNC, err.message, fixture);
+    } else {
+      report.fail(CHECK.ACTIVATE, `activate()에서 예외가 발생했습니다: ${messageOf(err)}`, fixture);
+    }
   }
 
-  const outside = domWatch.stop();
-  const newGlobals = diffKeys(globalsBefore, globalKeys());
+  if (activated) {
+    checkImmutable(report, fixture, given, logs, 'activate()');
 
-  // 10. 영역 격리
+    // 8. 로그 갱신 · 5. 동기성
+    if (session.hasSubscribers) {
+      const nextGiven = safeClone(nextLogs);
+      try {
+        session.update(nextGiven === CLONE_FAILED ? nextLogs : nextGiven);
+        report.pass(CHECK.LOG_UPDATE, 'onLogUpdate 콜백이 예외 없이 완료했습니다.', fixture);
+        checkImmutable(report, fixture, nextGiven, nextLogs, 'onLogUpdate 콜백');
+      } catch (err) {
+        if (err instanceof ToolContractError) {
+          syncOk = false;
+          report.fail(CHECK.SYNC, err.message, fixture);
+        } else {
+          report.fail(CHECK.LOG_UPDATE, `onLogUpdate 콜백에서 예외가 발생했습니다: ${messageOf(err)}`, fixture);
+        }
+      }
+    } else {
+      report.skip(CHECK.LOG_UPDATE, 'onLogUpdate를 구독하지 않습니다. 재실행 때마다 새로 activate됩니다.', fixture);
+    }
+  }
+
+  const docOutside    = docWatch.stop();
+  const shadowOutside = shadowWatch.stop();
+  const newGlobals    = diffKeys(globalsBefore, globalKeys());
+
+  // 9. 영역 격리 — activate가 터졌어도 그 전까지 만든 변경은 본다
+  const outside = [...docOutside, ...shadowOutside];
   if (outside.length > 0) {
-    report.fail(CHECK.ISOLATION, `host.mount 밖의 DOM이 변경되었습니다: ${outside[0]}`, fixture);
+    report.fail(CHECK.ISOLATION, `getContainer() 밖의 DOM이 변경되었습니다: ${outside[0]}`, fixture);
   } else if (newGlobals.length > 0) {
     report.fail(CHECK.ISOLATION, `window에 전역이 추가되었습니다: ${newGlobals.join(', ')}`, fixture);
   } else {
-    report.pass(CHECK.ISOLATION, 'mount 안에서만 그렸습니다.', fixture);
+    report.pass(CHECK.ISOLATION, '컨테이너 안에서만 그렸습니다.', fixture);
   }
 
-  // 11. 정리 — dispose 후 mount가 비고, 등록한 타이머·리스너가 남지 않아야 한다
-  checkCleanup(report, tool, mount, timers, fixture);
+  // 10. 정리 · 5. 동기성 — deactivate 후 타이머·전역 리스너가 남지 않아야 한다.
+  // 컨테이너 비우기와 구독 해제는 ToolHost 몫이라 도구가 남긴 DOM 자체는 문제가 아니다.
+  try {
+    session.deactivate();
+    const leaks = timers.outstanding();
+    if (leaks.length > 0) {
+      report.fail(CHECK.CLEANUP, `deactivate() 후에도 해제되지 않은 항목이 있습니다: ${leaks.join(', ')}`, fixture);
+    } else if (activated) {
+      report.pass(CHECK.CLEANUP, '남은 타이머·전역 리스너가 없습니다.', fixture);
+    }
+  } catch (err) {
+    if (err instanceof ToolContractError) {
+      syncOk = false;
+      report.fail(CHECK.SYNC, err.message, fixture);
+    } else {
+      report.fail(CHECK.CLEANUP, `deactivate()에서 예외가 발생했습니다: ${messageOf(err)}`, fixture);
+    }
+  }
+
+  if (syncOk && activated) {
+    report.pass(CHECK.SYNC, 'activate·deactivate·onLogUpdate 콜백이 모두 동기입니다.', fixture);
+  }
+
+  // 검사는 클릭을 흉내 내지 않으므로 위젯 콜백 오류는 보통 없다. 생겼다면 activate 중
+  // 도구가 직접 콜백을 부른 것이라 activate 실패로 본다.
+  if (callbackErrors.length > 0) {
+    report.fail(CHECK.ACTIVATE, `위젯 콜백에서 예외가 발생했습니다: ${messageOf(callbackErrors[0])}`, fixture);
+  }
 
   timers.restore();
   stage.remove();
-  return ok;
+  return activated;
 }
 
-function checkCleanup(report, tool, mount, timers, fixture) {
-  const hasDispose = typeof tool.dispose === 'function';
-
-  if (hasDispose) {
-    try {
-      tool.dispose();
-    } catch (err) {
-      report.fail(CHECK.CLEANUP, `dispose()에서 예외가 발생했습니다: ${messageOf(err)}`, fixture);
-      return;
-    }
-  }
-
-  const leaks = timers.outstanding();
-  if (leaks.length === 0) {
-    // mount를 비우는 것은 우리 몫이라 도구가 남긴 DOM 자체는 문제가 아니다 (설계문서 4.5).
-    // 여기서는 타이머·전역 리스너만 본다.
-    if (hasDispose) {
-      report.pass(CHECK.CLEANUP, '남은 타이머·전역 리스너가 없습니다.', fixture);
-    }
+function checkImmutable(report, fixture, given, original, when) {
+  if (given === CLONE_FAILED) {
+    report.skip(CHECK.IMMUTABLE, '픽스처를 복제할 수 없어 검사하지 못했습니다.', fixture);
     return;
   }
-
-  const detail = leaks.join(', ');
-  if (hasDispose) {
-    report.fail(CHECK.CLEANUP, `dispose() 후에도 해제되지 않은 항목이 있습니다: ${detail}`, fixture);
+  if (deepEqual(given, original)) {
+    report.pass(CHECK.IMMUTABLE, '로그를 수정하지 않았습니다.', fixture);
   } else {
-    report.warn(CHECK.CLEANUP, `dispose()가 없어 해제되지 않은 항목이 남습니다: ${detail}`, fixture);
+    report.fail(CHECK.IMMUTABLE, `${when} 실행 후 getLogs()가 준 로그가 변경되었습니다.`, fixture);
   }
 }
 
-function checkRenderDeterminism(report, tool, ctx, logs, fixture) {
-  // model은 한 번만 만들고 render만 2회 반복한다.
-  // draw()마다 analyze를 다시 돌리면 (1) 무거운 analyze 비용이 픽스처당 2배로 붙어
-  // 실행 시간(12번) 오탐을 만들고, (2) analyze가 비결정적일 때 이 검사가 render가 아니라
-  // analyze의 변동을 잡아 오진한다. analyze의 결정성은 7번이 따로 본다.
-  let model;
-  try {
-    model = tool.analyze(logs, ctx);
-  } catch (err) {
-    report.fail(CHECK.RENDER_DET, `재분석 중 예외가 발생했습니다: ${messageOf(err)}`, fixture);
-    return;
-  }
-
+/**
+ * 7. 결정성 — 같은 로그로 activate → deactivate → activate를 새 컨테이너에 반복해
+ * 그려진 DOM을 비교한다. 도구 객체는 실제처럼 재사용하므로, deactivate에서 상태를 비우지
+ * 않아 두 번째 실행이 달라지는 경우도 여기서 잡힌다.
+ */
+function checkDeterminism(report, tool, fixture, logs) {
   const draw = () => {
-    const container = document.createElement('div');   // 분리된 컨테이너
-    tool.render(model, createHost({ mount: container, filePath: '/validation/fixture.jsonl', log: () => {} }));
-    const html = container.innerHTML;
-    if (typeof tool.dispose === 'function') {
-      // 두 번째 렌더가 첫 번째의 잔여 상태에 영향받지 않게 한다
-      tool.dispose();
+    const stage = createStage();
+    const session = new ToolSession(tool, { filePath: FILE_PATH, logs: safeCloneOr(logs), log: () => {} });
+    session.mount(stage);
+    try {
+      session.activate();
+      return session.container.innerHTML;
+    } finally {
+      session.deactivate();
+      stage.remove();
     }
-    return html;
   };
 
   let a, b;
@@ -301,21 +306,29 @@ function checkRenderDeterminism(report, tool, ctx, logs, fixture) {
     a = draw();
     b = draw();
   } catch (err) {
-    report.fail(CHECK.RENDER_DET, `재렌더 중 예외가 발생했습니다: ${messageOf(err)}`, fixture);
+    report.fail(CHECK.DETERMINISM, `다시 activate하는 중 예외가 발생했습니다: ${messageOf(err)}`, fixture);
     return;
   }
 
   if (a === b) {
-    report.pass(CHECK.RENDER_DET, '2회 렌더 결과가 같습니다.', fixture);
+    report.pass(CHECK.DETERMINISM, '같은 로그로 두 번 activate한 화면이 같습니다.', fixture);
     return;
   }
-
-  // 같은 model을 두 번 넘겼는데 결과가 다르다면, render가 난수·시각을 쓰거나
-  // 첫 렌더에서 model을 변형시킨 것이다. 후자는 model을 매번 새로 만들 때는 가려진다.
-  report.fail(CHECK.RENDER_DET,
-    `같은 model로 2회 렌더한 결과가 다릅니다 (첫 차이: 문자 ${firstDiff(a, b)} 부근). ` +
+  report.fail(CHECK.DETERMINISM,
+    `같은 로그로 두 번 activate한 화면이 다릅니다 (첫 차이: 문자 ${firstDiff(a, b)} 부근). ` +
     'Date.now()·Math.random()으로 만든 id나 좌표가 있는지, ' +
-    'render가 model을 수정하지는 않는지 확인하세요.', fixture);
+    '이전 실행의 상태를 deactivate()에서 비웠는지 확인하세요.', fixture);
+}
+
+/**
+ * 화면에 보이지 않게 두되 document에는 붙인다. 완전히 떼어 두면 크기를 재는 도구가
+ * 실제와 다르게 동작한다. 크기는 메인 패널 도구 영역과 비슷하게 준다.
+ */
+function createStage() {
+  const stage = document.createElement('div');
+  stage.setAttribute('style', 'position:absolute;left:-99999px;top:0;width:800px;height:600px;');
+  document.body.appendChild(stage);
+  return stage;
 }
 
 // ── 리포트 누적 ─────────────────────────────────────────────
@@ -325,6 +338,7 @@ const RANK = { pass: 0, skip: 1, warn: 2, fail: 3 };
 /**
  * 항목별로 가장 나쁜 결과 하나만 남긴다.
  * 픽스처 5종을 돌리므로 그대로 쌓으면 같은 이름이 다섯 줄씩 나와 읽기 어렵다.
+ * 리포트는 항상 11행이다 (실행되지 않은 항목은 skip).
  */
 class Report {
   constructor(toolId) {
@@ -373,25 +387,45 @@ class Report {
 // ── 계측 ────────────────────────────────────────────────────
 
 /**
- * document 전체를 관찰하되 allowed(=mount) 하위 변경은 무시한다.
- * allowed가 null이면 모든 변경이 위반이다 (import 단계).
+ * root 아래 변경을 관찰하되 allowed(=도구 컨테이너) 하위 변경은 무시한다.
+ * allowed가 null이면 모든 변경이 위반이다 (import 단계, document 관찰).
+ * shadow root를 root로 넘기면 shadow 안쪽을 본다 — document 관찰로는 보이지 않는 곳이다.
  */
-function watchDom(allowed) {
-  if (typeof MutationObserver === 'undefined') {
+function watchMutations(root, allowed) {
+  if (typeof MutationObserver === 'undefined' || !root) {
     return { stop: () => [] };
   }
 
   const violations = [];
+
+  // 레코드는 비동기로 몰아서 온다. 그 사이 도구가 화면을 다시 그리며 예전 노드를 컨테이너에서
+  // 떼어 냈을 수 있어서, 처리 시점의 contains()만 보면 "컨테이너 밖"으로 잘못 판정된다.
+  // 그래서 컨테이너 안에 붙은 적이 있는 노드를 기억해 두고, 조상 사슬을 따라 판정한다.
+  const inside = new WeakSet();
+  const isAllowed = record => {
+    if (!allowed) {
+      return false;
+    }
+    for (let node = record.target; node; node = node.parentNode) {
+      if (node === allowed || inside.has(node)) {
+        if (record.type === 'childList') {
+          record.addedNodes.forEach(added => inside.add(added));
+        }
+        return true;
+      }
+    }
+    return false;
+  };
+
   const observer = new MutationObserver(records => {
     for (const record of records) {
-      if (allowed && (record.target === allowed || allowed.contains(record.target))) {
-        continue;
+      if (!isAllowed(record)) {
+        violations.push(describeMutation(record));
       }
-      violations.push(describeMutation(record));
     }
   });
 
-  observer.observe(document, {
+  observer.observe(root, {
     childList: true, subtree: true, attributes: true, characterData: true
   });
 
@@ -399,7 +433,7 @@ function watchDom(allowed) {
     stop() {
       // 아직 큐에 남은 레코드까지 받아야 마지막 변경을 놓치지 않는다
       observer.takeRecords().forEach(record => {
-        if (!(allowed && (record.target === allowed || allowed.contains(record.target)))) {
+        if (!isAllowed(record)) {
           violations.push(describeMutation(record));
         }
       });
@@ -429,6 +463,9 @@ function nodeName(node) {
   }
   if (node === document.body) {
     return 'document.body';
+  }
+  if (node.nodeType === 11) {
+    return 'shadow root';
   }
   if (node.nodeType === 3) {
     return '텍스트 노드';
@@ -547,6 +584,11 @@ function safeClone(value) {
   } catch {
     return CLONE_FAILED;
   }
+}
+
+function safeCloneOr(value) {
+  const cloned = safeClone(value);
+  return cloned === CLONE_FAILED ? value : cloned;
 }
 
 function globalKeys() {
