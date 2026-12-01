@@ -19,7 +19,8 @@ Extension Host와 Webview는 `postMessage`로만 통신한다.
 flowchart TB
     subgraph WV["웹뷰 (프론트)"]
         SB["SideBar<br/>sidebar-view/js/main.js"]
-        TOOL["Tool (Plug-in)<br/>*.tool.js"]
+        TOOL["Tool (Plug-in)<br/>plugins/&lt;id&gt;/index.js"]
+        HOST["ToolHost<br/>tool-host/ToolHost.js"]
         DOM["DOM"]
     end
 
@@ -28,12 +29,13 @@ flowchart TB
 
     subgraph BEMOD["확장 호스트 (백엔드 처리 모듈)"]
         LOG["LogParser<br/>로그 파싱·렌더"]
-        REG["ToolRegistry / ToolTemplate<br/>도구 관리"]
+        REG["ToolRegistry<br/>전역 저장소·경로 응답"]
         VAL["ValidationPanel<br/>검사"]
     end
 
     SB <--> FEAPI
-    TOOL -. "host 계약 (analyze/render, 메시지 아님)" .-> DOM
+    HOST -. "Tool API Table (activate/deactivate, 메시지 아님)" .-> TOOL
+    TOOL --> DOM
     SB --> DOM
     FEAPI <-->|postMessage| BEAPI
     BEAPI --> LOG
@@ -41,14 +43,14 @@ flowchart TB
     BEAPI --> VAL
 ```
 
-> **Tool은 FE-API Table을 거치지 않는다.** 도구는 `analyze/render/host` 계약으로만 동작하고
-> `acquireVsCodeApi`는 진입점이 회수하므로 확장과 직접 통신할 수 없다 (§3.3). 위 그림의 점선은
-> "도구가 FE가 준 host API로 DOM을 그린다"는 뜻이지 메시지 통신선이 아니다.
+> **Tool은 FE-API Table을 거치지 않는다.** 도구는 ToolHost가 주는 Tool API Table(`ToolHostApi`)로만
+> 동작하고 `acquireVsCodeApi`는 진입점이 회수하므로 확장과 직접 통신할 수 없다 (§3.3). 위 그림의
+> 점선은 함수 호출 계약이지 메시지 통신선이 아니다 ([plugin-tools.md](./plugin-tools.md)).
 
 - **FE-API Table** — `osciloscope/js/ApiTable.js`. `createApiTable(vscode)` → 발신 엔드포인트
   (`uiReady()`, `selectLogFile()`, …) + 수신 라우팅 `route({ [command]: handler })`.
-  SideBar와 메인 패널이 쓴다. **Tool(플러그인)은 쓰지 않는다** — 도구는 `analyze/render/host`
-  계약으로만 동작하고 `acquireVsCodeApi`는 진입점이 회수한다 (§3.3).
+  SideBar·메인 패널·검사 패널이 쓴다. **Tool(플러그인)은 쓰지 않는다** — 도구는 Tool API Table로만
+  동작하고 `acquireVsCodeApi`는 진입점이 회수한다 (§3.3).
 - **BE-API Table** — `src/ApiTable.ts`. `outbound(post)` → 발신 엔드포인트(`updateAllData()`,
   `toolsList()`, …), `route(message, handlers)` → 수신 라우팅. 세 채널이 자기 전송 함수를
   `outbound`에 bind해 쓰고, 실제 처리(로그 파싱·도구 관리·검사)는 뒤의 모듈이 맡는다.
@@ -82,19 +84,23 @@ interface OsciloScopeMessage {
 | command | 방향 | payload | 처리 |
 | --- | --- | --- | --- |
 | `UI_READY` | 패널 → ext | `{}` | ext: 버퍼된 메시지 flush |
-| `UPDATE_ALL_DATA` | ext → 패널 | `{ filePath, rawLogs, tool: { id, uri } }` | 패널: `tool.uri`를 import해 `analyze` → `render` |
+| `UPDATE_ALL_DATA` | ext → 패널 | `{ filePath, rawLogs, tool: { pluginName, … } }` | 패널: `pluginName`으로 경로 요청 → 재실행 규칙에 따라 update / activate |
+| `REQUEST_TOOL_PATH` | 패널 → ext | `{ pluginName }` | ext: installed.json에서 찾아 이 웹뷰 기준 URI로 회신 |
+| `TOOL_PATH` | ext → 패널 | `{ pluginName, uri?, mtime?, error? }` | 패널: `uri?v=mtime` import (`error`면 `load` 실패) |
 | `LOG_FILE_LOADED` | ext → 패널 | `{ fileName, filePath }` | 패널: 헤더 경로(`#hdrPath`) 표시 |
-| `TOOL_ERROR` | 패널 → ext | `{ toolId, message, phase }` | 패널: 안내 화면 표시 후 통지 (`phase`: `load`\|`analyze`\|`render`) |
+| `TOOL_ERROR` | 패널 → ext | `{ toolId, message, phase }` | ext: 출력 채널 기록 + 사이드바로 중계 |
 
-> **`UPDATE_ALL_DATA`의 payload가 바뀌었다.** 예전에는 `transformData` 결과(그룹 구조)를 보냈지만,
-> 이제 **원본 로그 + 실행할 도구**를 보낸다. 가공은 웹뷰에서 도구의 `analyze()`가 한다.
-> 커맨드 이름은 유지했다 — "이 데이터로 패널을 다시 그려라"는 의미가 여전히 맞다.
+> **실행할 도구는 이름으로 온다.** `UPDATE_ALL_DATA.tool`의 실행 키는 `pluginName`뿐이고, 경로는 메인
+> 패널이 `REQUEST_TOOL_PATH`로 직접 받는다. 같이 실려 오는 `id`·`uri`·`mtime`은 FE 전환 전 호환용이라
+> 웹뷰는 쓰지 않는다 (BE가 제거 예정).
 
-> **`tool.uri`는 메인 패널 웹뷰 기준으로 만들어야 한다.** `asWebviewUri`가 만드는 URL은 웹뷰
-> 인스턴스마다 다르다. `TOOLS_LIST`의 `uri`(사이드바 기준)를 재사용하면 로드에 실패한다.
+> **START 재실행 규칙.** 실행 중인 도구와 플러그인·`uri`·`mtime`이 모두 같으면 다시 import하지 않는다.
+> `onLogUpdate` 구독자가 있으면 구독 콜백만 새 로그로 부르고, 없으면 같은 모듈로 deactivate → activate.
+> 플러그인이 다르거나 `mtime`이 바뀌었으면(파일 수정) 새로 import한다.
 
-> **`tool`에 `name`·`version`이 없는 이유:** 확장은 도구를 실행하지 않으므로 `meta`를 모른다.
-> 메인 패널이 import 직후 `meta`를 읽어 헤더의 도구명을 채운다.
+> **`phase`** (`ToolErrorPhase`): `load`(경로 요청·import 실패, Tool 규격 위반) · `activate`(activate 예외
+> 또는 Promise 반환) · `update`(onLogUpdate 콜백 예외) · `callback`(위젯 콜백 예외 — 화면은 유지) ·
+> `deactivate`(deactivate 예외). 헤더 도구명은 실행 중인 도구의 `metadata`로 채운다.
 
 > **`VARIABLE_CHANGED`는 제거되었다.** 변수 선택은 이제 도구 내부의 관심사이고 확장이 알 필요가 없다.
 
@@ -105,32 +111,34 @@ interface OsciloScopeMessage {
 | `SELECT_LOG_FILE` | 사이드바 → ext | `{}` | ext: `showOpenDialog`로 `.jsonl` 선택 |
 | `LOG_FILE_LOADED` | ext → 사이드바 | `{ fileName, filePath }` | 사이드바: 파일명 표시 + START 활성화 |
 | `START_RENDER` | 사이드바 → ext | `{ toolId }` | ext: 선택 경로 + 도구로 `loadLogFile` |
-| `GET_TOOLS_LIST` | 사이드바 → ext | `{}` | ext: `ToolRegistry`로 스캔 후 회신 |
-| `TOOLS_LIST` | ext → 사이드바 | 아래 참조 | 사이드바: 각 도구를 import해 meta를 채운 뒤 렌더 |
+| `GET_TOOLS_LIST` | 사이드바 → ext | `{}` | ext: installed.json·plugin.json을 읽어 회신 |
+| `TOOLS_LIST` | ext → 사이드바 | 아래 참조 | 사이드바: 받은 이름·버전·설명으로 바로 렌더 (도구 import 없음) |
 | `SELECT_TOOL` | 사이드바 → ext | `{ toolId }` | ext: 선택 도구 보관 |
-| `CREATE_TOOL` | 사이드바 → ext | `{}` | ext: ID 입력받아 스켈레톤 생성 후 에디터로 열기 |
-| `COPY_TOOL` | 사이드바 → ext | `{ toolId }` | ext: 기본 도구를 워크스페이스로 복사 |
-| `OPEN_TOOL` | 사이드바 → ext | `{ toolId }` | ext: 도구 파일을 에디터로 열기 |
-| `TOOL_CREATED` | ext → 사이드바 | `{ toolId, filePath }` | 사이드바: 새 도구를 선택 상태로 |
+| `OPEN_TOOL` | 사이드바 → ext | `{ toolId }` | ext: 도구 진입 파일을 에디터로 열기 |
 | `TOOLS_CHANGED` | ext → 사이드바 | `{}` | 사이드바: `GET_TOOLS_LIST` 재요청 |
 | `VALIDATE_TOOL` | 사이드바 → ext | `{ toolId }` | ext: 검사 패널을 띄워 실행 |
 | `VALIDATION_RESULT` | ext → 사이드바 | `ValidationReport` | 사이드바: 행에 결과 아이콘 |
-| `TOOL_ERROR` | ext ↔ 사이드바 | `{ toolId, message, phase }` | 사이드바: 해당 행을 실패 표시 |
+| `TOOL_ERROR` | ext → 사이드바 | `{ toolId, message, phase }` | 사이드바: `load`·`activate`·`update`는 실패(✕, 선택 불가), `callback`·`deactivate`는 경고(!) |
 
-`TOOLS_LIST`의 payload — **확장은 파일 정보만 보낸다.** 이름·버전은 사이드바가 import해서 채운다.
+> 만들기(`CREATE_TOOL`) · 복사(`COPY_TOOL`) · `TOOL_CREATED`는 워크스페이스 도구 경로와 함께 제거됐다.
+
+`TOOLS_LIST`의 payload — **확장이 plugin.json을 읽어 표시 정보까지 보낸다.** 사이드바는 도구 코드를
+import하지 않는다.
 
 ```ts
 {
   tools: Array<{
-    id         : string;              // 파일명에서 추출 (<id>.tool.js)
-    source     : 'builtin' | 'user';
-    uri        : string;              // 사이드바 웹뷰 기준 asWebviewUri
-    mtime      : number;              // ESM 캐시 무효화용
-    overrides? : boolean;             // 같은 id의 기본 도구를 재정의한 사용자 도구
-    error?     : string;              // 확장 단계에서 이미 실패 (ID 형식 위반, 멀티루트 중복 등)
+    pluginName  : string;             // installed.json의 plugin_name — 선택·검사·실행의 키
+    id          : string;             // pluginName과 같은 값 (호환용)
+    name        : string;             // plugin.json의 표시 이름. 못 읽었으면 id
+    version     : string;
+    description : string;
+    hostApi     : string;
+    source      : 'builtin' | 'user'; // builtin = 확장이 시드한 기본 도구, user = 수동 설치
+    uri         : string;             // [FE 전환 후 제거] 웹뷰는 쓰지 않는다
+    mtime       : number;             // [FE 전환 후 제거]
+    error?      : string;             // plugin.json 오류 · hostApi 비호환 · 진입 파일 없음 등
   }>;
-  trusted        : boolean;           // 워크스페이스 신뢰 — false면 사용자 도구 미로드
-  workspaceReady : boolean;           // 워크스페이스 유무 — false면 '만들기' 비활성
 }
 ```
 
@@ -146,7 +154,7 @@ interface OsciloScopeMessage {
 | command | 방향 | payload | 처리 |
 | --- | --- | --- | --- |
 | `UI_READY` | 검사 패널 → ext | `{}` | ext: `RUN_VALIDATION` 송신 |
-| `RUN_VALIDATION` | ext → 검사 패널 | `{ toolId, toolUri }` | 패널: `runValidation()` 실행 |
+| `RUN_VALIDATION` | ext → 검사 패널 | `{ toolId, toolUri }` | 패널: `runValidation()` 실행 (11항목) |
 | `VALIDATION_RESULT` | 검사 패널 → ext | `ValidationReport` | ext: 출력 채널에 상세, 사이드바로 중계 |
 
 ```ts
@@ -154,7 +162,7 @@ interface ValidationReport {
   toolId : string;
   ok     : boolean;                    // fail이 하나도 없으면 true (warn만이면 true)
   checks : Array<{
-    name    : string;                  // '영역 격리', '렌더 결정성' 등
+    name    : string;                  // '영역 격리', '결정성' 등
     status  : 'pass' | 'fail' | 'warn' | 'skip';
     fixture?: string;                  // 어느 픽스처에서 났는지
     message : string;                  // 실패 시 구체적 위치 포함
@@ -162,8 +170,10 @@ interface ValidationReport {
 }
 ```
 
-`checks`는 **항상 12행**이고 검사 번호 순으로 정렬된다. 실행되지 않은 항목은 `skip`이다.
-`toolUri`도 **검사 패널 웹뷰 기준**으로 만들어야 한다.
+`checks`는 **항상 11행**이고 검사 번호 순으로 정렬된다. 실행되지 않은 항목은 `skip`이다.
+항목 목록은 [plugin-tools.md](./plugin-tools.md#유효성-검사). `toolUri`도 **검사 패널 웹뷰 기준**으로
+만들어야 한다 (`REQUEST_TOOL_PATH`로 대체 예정). plugin.json 오류·hostApi 비호환 플러그인은 패널을 띄우기
+전에 확장이 `로드` 실패 리포트로 끝낸다.
 
 ## 시퀀스 (사이드바 → 메인 패널)
 
@@ -174,8 +184,7 @@ sequenceDiagram
     participant MP as 메인 패널
 
     SB->>EXT: GET_TOOLS_LIST
-    EXT-->>SB: TOOLS_LIST (파일 정보만)
-    Note over SB: 각 도구를 import해 meta 수집
+    EXT-->>SB: TOOLS_LIST (plugin.json 정보 포함)
 
     SB->>EXT: SELECT_LOG_FILE
     Note over EXT: showOpenDialog
@@ -187,8 +196,10 @@ sequenceDiagram
     EXT->>MP: createOrShow (패널 오픈)
     MP-->>EXT: UI_READY
     EXT->>MP: LOG_FILE_LOADED (헤더 경로)
-    EXT->>MP: UPDATE_ALL_DATA { filePath, rawLogs, tool }
-    Note over MP: tool.uri import → analyze → render
+    EXT->>MP: UPDATE_ALL_DATA { filePath, rawLogs, tool: { pluginName } }
+    MP->>EXT: REQUEST_TOOL_PATH { pluginName }
+    EXT-->>MP: TOOL_PATH { uri, mtime }
+    Note over MP: import(uri?v=mtime) → mount(shadow root) → activate(api)
 ```
 
 ## 브릿지 구현 위치

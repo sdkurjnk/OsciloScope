@@ -55,11 +55,18 @@ export enum CommandTypes {
     // 메인 웹뷰 → ext → sidebar webview: 도구 로드/실행 실패 통지 (ToolErrorPayload)
 }
 
-// TOOL_ERROR payload의 phase. 도구 생명주기의 어느 단계에서 실패했는지 구분한다.
+// TOOL_ERROR payload의 phase. 도구 생명주기(Tool API Table)의 어느 단계에서 실패했는지 구분한다.
 export enum ToolErrorPhase {
-    LOAD    = "load",
-    ANALYZE = "analyze",
-    RENDER  = "render"
+    LOAD       = "load",
+    // import 실패, 경로 요청 실패, Tool 규격 위반
+    ACTIVATE   = "activate",
+    // activate() 예외 또는 Promise 반환
+    UPDATE     = "update",
+    // onLogUpdate 콜백 예외 (START 재실행 시)
+    CALLBACK   = "callback",
+    // 위젯 콜백(varList onSelect 등) 예외
+    DEACTIVATE = "deactivate"
+    // deactivate() 예외
 }
 
 // 전선 위의 느슨한 봉투. 커맨드별 payload 타입은 아래 ProtocolMap이 묶는다.

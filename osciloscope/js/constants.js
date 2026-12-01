@@ -30,9 +30,11 @@ export const CommandTypes = Object.freeze({
 });
 
 export const ToolErrorPhase = Object.freeze({
-  LOAD    : 'load',
-  ANALYZE : 'analyze',
-  RENDER  : 'render'
+  LOAD       : 'load',
+  ACTIVATE   : 'activate',
+  UPDATE     : 'update',
+  CALLBACK   : 'callback',
+  DEACTIVATE : 'deactivate'
 });
 
 export const HOST_API_VERSION = '1.0.0';

@@ -11,7 +11,7 @@
 
 - **웹뷰(프론트, 노란색)** — 위쪽. 왼쪽 `SideBar`는 파일·도구 선택 창구, 오른쪽은 메인 패널이다.
   메인 패널에서는 `VisualizerApp`이 `ToolLoader`로 도구를 불러와 `ToolHost`(ToolSession)에 넘기고,
-  `ToolHost`가 도구의 `analyze/render`를 호출하면 **`Tool`이 `DOM`에 그림**을 그린다.
+  `ToolHost`가 도구의 `activate(api)`를 호출하면 **`Tool`이 `DOM`(자기 shadow root 안)에 그림**을 그린다.
 - **API Table 두 층 + `PostMessage`** — 가운데. 웹뷰는 `API Table/FE`, 확장은 `API Table/BE`라는
   단일 창구만 거쳐 통신한다. 바깥 컴포넌트는 raw 메시지를 직접 만들지 않는다.
 - **확장 호스트(백엔드, 파란색)** — 아래. `LogParser`(파싱)·`ToolRegistry`(도구 스캔)와
@@ -20,7 +20,7 @@
 읽을 때 헷갈리기 쉬운 세 가지:
 
 - **`Tool`은 점선이다** — 신뢰할 수 없는 사용자 코드라 API Table에 직접 닿지 못한다. 데이터는
-  `ToolHost`가 `analyze(rawLogs)`/`render(mount)`의 **인자**로 떠먹여 준다(샌드박스, 아래 [도구는 웹뷰에서 돈다](#도구는-웹뷰에서-돈다)).
+  `ToolHost`가 `activate(api)`로 넘기는 Tool API Table(`getLogs()`·`getContainer()` 등)로만 받는다(아래 [도구는 웹뷰에서 돈다](#도구는-웹뷰에서-돈다)).
 - **`API Table/FE`는 웹뷰마다 별도 인스턴스다** — 사이드바와 메인 패널은 격리된 런타임이라
   각자 하나씩 가진다. 그림에선 한 박스로 압축했다.
 - **`API Table/BE`는 런타임 허브가 아니라 프로토콜 정본**(`ApiTable.ts`)이다 — 호스트들이 그
@@ -46,18 +46,18 @@ VS Code 확장은 서로 다른 두 프로세스로 나뉜다. OsciloScope도 �
 ## 도구는 웹뷰에서 돈다
 
 분석 기능은 **도구(tool)** 라는 플러그인으로 분리되어 있다. 도구는 브라우저 ES 모듈이고,
-`analyze`(계산)와 `render`(표현) 두 훅을 내보낸다.
+`metadata`와 `activate`·`deactivate`를 내보내고, ToolHost가 주는 Tool API Table로만 동작한다
+(정본: `assets/templates/osciloscope-tool.d.ts`).
 
-**확장은 도구 코드를 단 한 줄도 실행하지 않는다.** 목록에 표시할 이름·버전을 읽는 것조차
-웹뷰가 `import`해서 한다. 이 배치의 이점은 사용자 코드가 Node 컨텍스트에 닿지 않는다는 점이다 —
+**확장은 도구 코드를 단 한 줄도 실행하지 않는다.** 목록에 표시할 이름·버전은 plugin.json에서 읽는다. 이 배치의 이점은 사용자 코드가 Node 컨텍스트에 닿지 않는다는 점이다 —
 파일 접근, 네트워크, 확장 API로 가는 통로가 구조적으로 없다.
 
 | | 확장이 하는 일 | 웹뷰가 하는 일 |
 | --- | --- | --- |
-| 도구 파일 | 스캔·감시·생성·복사 | `import`·실행 |
-| 로그 | 읽기 + `JSON.parse` | `analyze()`로 가공 |
-| 화면 | 없음 | `render()`로 그리기 |
-| 검사 | 패널 수명·타임아웃 | 12개 항목 실행 |
+| 도구 파일 | 전역 저장소 관리·감시, plugin.json 검증, 경로 응답 | `import`·실행 |
+| 로그 | 읽기 + `JSON.parse` | 도구가 `getLogs()`로 받아 가공 |
+| 화면 | 없음 | 도구가 `getContainer()`(shadow root)에 그리기 |
+| 검사 | 패널 수명·타임아웃 | 11개 항목 실행 |
 
 도구 작성 방법은 [plugin-tools.md](./plugin-tools.md)에 있다.
 
@@ -98,15 +98,15 @@ extension.ts               진입점. 프로바이더 등록 + loadLogFile 조�
 index.html                 헤더 + #pluginRoot (도구 영역). CSP 메타 포함
 js/
 ├─ main.js                 진입점: new VisualizerApp().init()
-├─ VisualizerApp.js        메시지 수신 → 도구 로드 → analyze → render
-└─ constants.js            CommandTypes (백엔드와 값이 일치해야 함)
-css/ (layout / sidebar / timeline — 위젯 스타일은 .osc-widget 하위로 스코핑)
+├─ VisualizerApp.js        메시지 수신 → 경로 요청 → 도구 로드 → mount → activate
+└─ constants.js            CommandTypes · ToolErrorPhase · HOST_API_VERSION (자동 생성)
+css/layout.css             헤더·도구 영역·실패 안내 (위젯 스타일은 tool-host/widgets/widgets.css)
 
-tool-host/                 도구 실행 기반 (두 웹뷰가 공유)
-├─ ToolLoader.js           import + 캐시 무효화 + meta 수집 + 실패 처리
-├─ ToolHost.js             helpers · widgets · ctx/host 생성 · ToolSession 생명주기
-├─ ToolValidator.js        픽스처 주입 + 12개 검사 항목
-├─ widgets/                layout · varList · timeline (기존 UI를 이관)
+tool-host/                 도구 실행 기반 (메인 패널·검사 패널이 공유)
+├─ ToolLoader.js           import + 캐시 무효화 + 형태 검사, 목록 항목 변환
+├─ ToolHost.js             Tool API Table 구현 · Shadow DOM · ToolSession 생명주기
+├─ ToolValidator.js        픽스처 주입 + 11개 검사 항목
+├─ widgets/                layout · varList · timeline + widgets.css (shadow root에 주입)
 └─ fixtures/               검사용 표준 입력 5종
 
 sidebar-view/              사이드바 뷰 프론트
@@ -147,7 +147,9 @@ sequenceDiagram
     MP-->>EXT: UI_READY
     EXT->>MP: LOG_FILE_LOADED (헤더 경로)
     EXT->>MP: UPDATE_ALL_DATA {filePath, rawLogs, tool}
-    Note over MP: tool.uri import →<br/>analyze() → render(#pluginRoot)
+    MP->>EXT: REQUEST_TOOL_PATH {pluginName}
+    EXT-->>MP: TOOL_PATH {uri, mtime}
+    Note over MP: import(uri?v=mtime) →<br/>mount(#pluginRoot) → activate(api)
 ```
 
 > 메인 패널은 로드 완료 시 `UI_READY`를 보낸다. 그 전에 도착한 메시지(⑦)는 VS Code가

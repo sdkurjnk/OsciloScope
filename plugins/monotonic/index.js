@@ -1,4 +1,4 @@
-/// <reference path="./osciloscope-tool.d.ts" />
+/// <reference path="../../assets/templates/osciloscope-tool.d.ts" />
 
 /**
  * monotonic — 단조 증가 변수 추출 (기본 도구)
@@ -10,7 +10,10 @@
  * 그룹을 새로 만들고, 화면도 직접 그린다 — 자유 시각화가 실제로 가능하다는 것을
  * 코드로 보여주기 위한 참고 구현이다.
  *
- * @type {OsciloScopeTool}
+ * 생명주기: activate에서 그리고, onLogUpdate를 구독해 START 재실행 때 다시 그린다.
+ * 상태를 도구 객체에 붙이지 않는다 — 객체는 실행마다 재사용된다.
+ *
+ * @type {Tool}
  */
 
 const SPARK_W = 120;
@@ -18,109 +21,120 @@ const SPARK_H = 28;
 const PAD     = 3;
 
 export default {
-  meta: {
+  metadata: {
     id: 'monotonic',
     name: '단조 증가 변수',
     version: '1.0.0',
     description: '값이 계속 증가하기만 한 숫자 변수를 골라내 값 추이를 그립니다.'
   },
 
-  /**
-   * 조건 필터링 + 분석 결과 기준 그룹 재구성.
-   * change-detector가 스코프(Global/Local)로 나누는 것과 달리, 여기서는
-   * '단조 증가' / '그 외'로 나눈다 — 그룹 축이 분석 내용이 될 수 있다는 예시다.
-   *
-   * @param {RawLog[]} rawLogs
-   * @param {ToolContext} ctx
-   */
-  analyze(rawLogs, ctx) {
-    const index = {};
-
-    for (const log of rawLogs) {
-      const varKey = ctx.helpers.varKeyOf(log);
-
-      if (!index[varKey]) {
-        index[varKey] = {
-          varKey,
-          varName : log.name,
-          scope   : ctx.helpers.groupOf(log),
-          func    : log.func,
-          callId  : log.call_id,
-          values  : []
-        };
-      }
-
-      // deleted는 값이 없으므로 추이에서 뺀다. 숫자가 아닌 값이 하나라도 섞이면
-      // 그 변수는 숫자 변수가 아니라고 보고 아래에서 탈락시킨다.
-      if (log.event !== 'deleted') {
-        index[varKey].values.push(log.data);
-      }
-    }
-
-    const rising = [];
-    const others = [];
-
-    for (const entry of Object.values(index)) {
-      const numbers = toNumbers(entry.values);
-      const result  = { ...entry, numbers, numeric: numbers !== null };
-
-      if (numbers !== null && isStrictlyIncreasing(numbers)) {
-        result.delta = numbers[numbers.length - 1] - numbers[0];
-        rising.push(result);
-      } else {
-        others.push(result);
-      }
-    }
-
-    // 증가폭이 큰 순으로. 같으면 varKey로 묶어 순서를 고정한다 —
-    // 정렬이 불안정하면 같은 입력에도 화면이 달라져 렌더 결정성 검사에 걸린다.
-    rising.sort((a, b) => b.delta - a.delta || compareKey(a, b));
-    others.sort(compareKey);
-
-    ctx.log(`단조 증가 ${rising.length}건 / 전체 ${rising.length + others.length}건`);
-
-    const groups = {};
-    if (rising.length) { groups['단조 증가'] = rising; }
-    if (others.length) { groups['그 외']    = others; }
-
-    return { groups, total: rising.length + others.length, risingCount: rising.length };
+  /** @param {ToolHostApi} api */
+  activate(api) {
+    const draw = logs => render(analyze(logs, api), api.getContainer());
+    draw(api.getLogs());
+    // 구독 해제는 deactivate 때 ToolHost가 한다.
+    api.onLogUpdate(draw);
   },
 
-  /**
-   * 위젯 없이 직접 그린다. 스타일은 인라인 속성으로만 준다 —
-   * <style> 태그를 넣으면 mount 밖까지 영향이 가고, 도구끼리 클래스명이 섞인다.
-   *
-   * @param {any} model
-   * @param {ToolHost} host
-   */
-  render(model, host) {
-    host.mount.textContent = '';
-
-    const root = el('div', {
-      overflowY : 'auto',
-      height    : '100%',
-      padding   : '16px 20px',
-      fontFamily: "'Consolas', 'Courier New', monospace"
-    });
-
-    if (model.total === 0) {
-      root.appendChild(notice('분석할 변수가 없습니다.'));
-      host.mount.appendChild(root);
-      return;
-    }
-
-    root.appendChild(summary(model));
-
-    for (const [groupName, entries] of Object.entries(model.groups)) {
-      root.appendChild(section(groupName, entries, groupName === '단조 증가'));
-    }
-
-    host.mount.appendChild(root);
-  },
-
-  /** 타이머·전역 리스너를 쓰지 않으므로 비워 둔다. */
-  dispose() {}
+  /** 타이머·전역 리스너를 쓰지 않으므로 비워 둔다. 컨테이너 정리는 ToolHost 몫이다. */
+  deactivate() {}
 };
+
+// ── 분석 ───────────────────────────────────────────────────
+
+/**
+ * 조건 필터링 + 분석 결과 기준 그룹 재구성.
+ * change-detector가 스코프(Global/Local)로 나누는 것과 달리, 여기서는
+ * '단조 증가' / '그 외'로 나눈다 — 그룹 축이 분석 내용이 될 수 있다는 예시다.
+ *
+ * @param {readonly RawLog[]} logs  수정하지 않는다
+ * @param {ToolHostApi} api
+ */
+function analyze(logs, api) {
+  const index = {};
+
+  for (const log of logs) {
+    const varKey = api.helpers.varKeyOf(log);
+
+    if (!index[varKey]) {
+      index[varKey] = {
+        varKey,
+        varName : log.name,
+        scope   : api.helpers.groupOf(log),
+        func    : log.func,
+        callId  : log.call_id,
+        values  : []
+      };
+    }
+
+    // deleted는 값이 없으므로 추이에서 뺀다. 숫자가 아닌 값이 하나라도 섞이면
+    // 그 변수는 숫자 변수가 아니라고 보고 아래에서 탈락시킨다.
+    if (log.event !== 'deleted') {
+      index[varKey].values.push(log.data);
+    }
+  }
+
+  const rising = [];
+  const others = [];
+
+  for (const entry of Object.values(index)) {
+    const numbers = toNumbers(entry.values);
+    const result  = { ...entry, numbers, numeric: numbers !== null };
+
+    if (numbers !== null && isStrictlyIncreasing(numbers)) {
+      result.delta = numbers[numbers.length - 1] - numbers[0];
+      rising.push(result);
+    } else {
+      others.push(result);
+    }
+  }
+
+  // 증가폭이 큰 순으로. 같으면 varKey로 묶어 순서를 고정한다 —
+  // 정렬이 불안정하면 같은 입력에도 화면이 달라져 렌더 결정성 검사에 걸린다.
+  rising.sort((a, b) => b.delta - a.delta || compareKey(a, b));
+  others.sort(compareKey);
+
+  api.log(`단조 증가 ${rising.length}건 / 전체 ${rising.length + others.length}건`);
+
+  const groups = {};
+  if (rising.length) { groups['단조 증가'] = rising; }
+  if (others.length) { groups['그 외']    = others; }
+
+  return { groups, total: rising.length + others.length, risingCount: rising.length };
+}
+
+/**
+ * 위젯 없이 직접 그린다. 스타일은 인라인 속성으로 준다.
+ * (컨테이너가 shadow root 안이라 <style> 태그를 넣어도 바깥으로 새지 않는다.
+ *  이 예시는 코드 한 곳에서 모양을 다 보이려고 인라인을 택했다.)
+ *
+ * @param {any} model
+ * @param {HTMLElement} container  api.getContainer()
+ */
+function render(model, container) {
+  container.textContent = '';
+
+  const root = el('div', {
+    overflowY : 'auto',
+    height    : '100%',
+    padding   : '16px 20px',
+    fontFamily: "'Consolas', 'Courier New', monospace"
+  });
+
+  if (model.total === 0) {
+    root.appendChild(notice('분석할 변수가 없습니다.'));
+    container.appendChild(root);
+    return;
+  }
+
+  root.appendChild(summary(model));
+
+  for (const [groupName, entries] of Object.entries(model.groups)) {
+    root.appendChild(section(groupName, entries, groupName === '단조 증가'));
+  }
+
+  container.appendChild(root);
+}
 
 // ── 화면 조각 ──────────────────────────────────────────────
 
