@@ -13,7 +13,7 @@
  */
 
 import { createApiTable, CommandTypes } from '../../js/ApiTable.js';
-import { loadToolInfos } from '../../tool-host/ToolLoader.js';
+import { toListEntry } from '../../tool-host/ToolLoader.js';
 
 // 도구를 import하기 전에 API를 잡고 전역에서 지운다 (설계문서 3.3).
 const vscode = acquireVsCodeApi();
@@ -91,7 +91,8 @@ async function onToolsList(payload) {
   showNotice(trusted, workspaceReady);
 
   // 각 도구를 import해서 meta를 채운다. 실패한 것도 목록에 남는다 (설계문서 5.6).
-  const loaded = await loadToolInfos(tools);
+  // 이름·버전·설명은 확장이 plugin.json에서 읽어 보낸다. 도구 코드는 import하지 않는다.
+  const loaded = tools.map(toListEntry);
   if (seq !== state.listSeq) {
     return;   // 그 사이 목록이 다시 왔다
   }

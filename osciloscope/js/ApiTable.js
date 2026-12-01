@@ -39,6 +39,8 @@ export function createApiTable(vscode) {
     // 프론트 준비 완료 신호
     toolError        : (payload) => send(CommandTypes.TOOL_ERROR, payload),
     // 도구 로드/실행 실패 통지 { toolId, message, phase }
+    requestToolPath  : (pluginName) => send(CommandTypes.REQUEST_TOOL_PATH, { pluginName }),
+    // 플러그인 이름으로 이 웹뷰 기준 경로 요청 → TOOL_PATH { pluginName, uri?, mtime?, error? }
     selectLogFile    : ()        => send(CommandTypes.SELECT_LOG_FILE),
     // 로그 파일 선택 요청
     startRender      : (toolId)  => send(CommandTypes.START_RENDER, { toolId }),

@@ -1,3 +1,121 @@
+/* ── 표준 위젯 스타일 (Shadow DOM 안) ──
+ * ToolHost가 도구 컨테이너의 shadow root마다 <link>로 넣는다. 바깥 페이지 CSS는 shadow 안에
+ * 들어오지 않으므로, 위젯이 쓰는 스타일은 전부 이 파일 하나에 있어야 한다.
+ * (예전 css/layout.css의 위젯 부분 + css/sidebar.css + css/timeline.css)
+ *
+ * 상속 속성(font-family, color)과 --vscode-* 변수는 shadow host에서 상속되므로 여기서 주지 않는다. */
+
+/* 전역 리셋이 shadow 안에는 적용되지 않는다. 빠지면 위젯의 <p> 여백·box-sizing이 달라져
+   화면이 Shadow DOM 이전과 달라진다. */
+* { box-sizing: border-box; margin: 0; padding: 0; }
+
+/* getContainer()가 돌려주는 도구 영역 */
+.osc-tool-root {
+  height: 100%;
+  overflow: hidden;
+}
+
+/* ── 2단 레이아웃 위젯 (host.widgets.layout) ── */
+.osc-widget.osc-layout {
+  display: flex;
+  height: 100%;
+  overflow: hidden;
+}
+.osc-widget .osc-pane-left {
+  width: 220px;
+  flex-shrink: 0;
+  background: #252526;
+  border-right: 1px solid #3c3c3c;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+.osc-widget .osc-pane-right {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+}
+
+/* ── 변수 목록 위젯 (host.widgets.varList) ──
+ * 전역이던 스타일을 .osc-widget 하위로 한정한다.
+ * 클래스명이 .vi, .vn, .vt처럼 짧아서 사용자 도구가 같은 이름을 쓰면 섞이기 때문. */
+
+.osc-widget.osc-varlist {
+  height: 100%;
+  overflow-y: auto;
+}
+.osc-widget.osc-varlist::-webkit-scrollbar { width: 5px; }
+.osc-widget.osc-varlist::-webkit-scrollbar-thumb { background: #3c3c3c; border-radius: 3px; }
+
+.osc-widget .osc-list-empty {
+  padding: 12px;
+  color: #555;
+  font-size: 12px;
+}
+
+/* Scope group */
+.osc-widget .sg { border-bottom: 1px solid #3c3c3c; }
+.osc-widget .sg-lbl {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #cccccc;
+  cursor: pointer;
+  user-select: none;
+}
+.osc-widget .sg-lbl:hover { background: #2a2d2e; }
+.osc-widget .sg-name {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.osc-widget .sg-cnt { font-size: 10px; color: #858585; flex-shrink: 0; }
+.osc-widget .chev { font-size: 10px; color: #858585; transition: transform .15s; }
+.osc-widget .sg.collapsed .chev { transform: rotate(-90deg); }
+.osc-widget .sg.collapsed .vl { display: none; }
+
+/* Variable items */
+.osc-widget .vl { padding: 4px 0; }
+.osc-widget .vi {
+  padding: 5px 12px 5px 26px;
+  font-size: 12px;
+  color: #9d9d9d;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.osc-widget .vi:hover { background: #2a2d2e; color: #cccccc; }
+.osc-widget .vi.active { background: #04395e; color: #4fc1ff; }
+.osc-widget .vt {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: #3c3c3c;
+  color: #858585;
+  flex-shrink: 0;
+}
+.osc-widget .vi.active .vt { background: #1b3a4b; color: #4fc1ff; }
+.osc-widget .vn { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+/* 변수 행 call_id 칩 (같은 이름 변수의 호출 인스턴스 구분) */
+.osc-widget .vc {
+  margin-left: auto;
+  font-size: 9px;
+  color: #4fc1ff;
+  background: rgba(4,57,94,.25);
+  border: 1px solid #1b4f72;
+  border-radius: 3px;
+  padding: 0 4px;
+  flex-shrink: 0;
+}
+
 /* ── 타임라인 위젯 (host.widgets.timeline) ──
  * 전역이던 스타일을 .osc-widget 하위로 한정한다 (설계문서 10장). */
 
